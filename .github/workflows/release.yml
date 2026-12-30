@@ -18,7 +18,13 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v5
+      # actions/checkout can't find commits here, because this repo uses git's newer sha256 ids
+      - name: get the code
+        shell: bash
+        run: |
+          git clone --no-checkout --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+          git fetch --depth 1 origin "$GITHUB_SHA"
+          git checkout --quiet --detach FETCH_HEAD
       - run: rustup update stable --no-self-update
       - run: cargo test --locked
       - run: cargo build --release --locked
@@ -29,4 +35,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "build-${{ github.run_number }}" target/release/crew.exe
-          --target "$GITHUB_SHA" --title "crew build ${{ github.run_number }}" --generate-notes
+          --target main --title "crew build ${{ github.run_number }}" --generate-notes
