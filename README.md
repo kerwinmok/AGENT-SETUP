@@ -65,6 +65,14 @@ Run the last one on two PCs and they split the work. **Crew** on the desktop sho
 | `crew update` | Get the newest crew |
 | `crew setup --remove` | Disconnect crew from Claude Code |
 
+## Fewer approvals
+
+Set this once on every PC, in the Claude app:
+
+- **Stop most questions:** pick **Auto** in the mode menu under the message box. Claude then checks risky actions itself and asks you far less. The app remembers the mode for each folder.
+- **Answer from your phone:** in Settings > Code, turn on **Connect new sessions to Remote Control**. Your sessions then show up in the Claude app on your phone, if it uses the same account. The PC must stay on with the app open.
+- **Bypass permissions** never asks at all. Use it only on a PC with nothing on it that you'd mind losing.
+
 ## Good to know
 
 - **Studio:** use one Studio window per agent, with a place file from that agent's own folder. Don't sync two agents into one Team Create place.
