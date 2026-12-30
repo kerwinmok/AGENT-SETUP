@@ -1,6 +1,7 @@
 //! The crew command. This file only reads the command line and prints results.
 
 mod app;
+mod awake;
 mod board;
 mod gemini;
 mod hook;
@@ -96,6 +97,12 @@ enum Cmd {
     },
     /// Open the dashboard
     App {
+        /// Used by the program itself
+        #[arg(long, hide = true)]
+        here: bool,
+    },
+    /// Make the screens black and keep this PC awake, until Esc or a click
+    Dark {
         /// Used by the program itself
         #[arg(long, hide = true)]
         here: bool,
@@ -210,6 +217,7 @@ fn run(command: Cmd) -> Result<()> {
         }
         Cmd::Ask { question, model } => println!("{}", gemini::ask(&question, &model)?),
         Cmd::App { here } => app::open(here)?,
+        Cmd::Dark { here } => awake::black_screen(here)?,
         Cmd::Init { base } => {
             let who = work::init(Path::new("."), &base)?;
             println!("Board ready. Finished tasks go into {base}, signed {} <{}>.", who.name, who.email);
