@@ -19,7 +19,7 @@ use eframe::egui::{
 };
 
 use crate::board::{Board, Problem, Result, State, Task, age, now, quiet, read};
-use crate::{local, work};
+use crate::{awake, local, work};
 
 const REFRESH: Duration = Duration::from_secs(15);
 
@@ -64,11 +64,21 @@ pub fn open(here: bool) -> Result<()> {
     };
     eframe::run_native("Crew", options, Box::new(|creation| {
         style(&creation.egui_ctx);
+        awake::keep(true, false);
         let found = Arc::new(Mutex::new(Found::default()));
         let (orders, inbox) = channel();
         let (shared, window) = (found.clone(), creation.egui_ctx.clone());
         thread::spawn(move || talk_to_github(&inbox, &shared, &window));
-        Ok(Box::new(Dashboard { pc, found, orders, game: String::new(), form: Form::default(), message: String::new() }))
+        Ok(Box::new(Dashboard {
+            pc,
+            found,
+            orders,
+            game: String::new(),
+            form: Form::default(),
+            message: String::new(),
+            awake: true,
+            problem: String::new(),
+        }))
     }))
     .map_err(|error| Problem::Other(format!("can't open the window: {error}")))
 }
@@ -146,6 +156,10 @@ struct Dashboard {
     game: String,
     form: Form,
     message: String,
+    /// Whether this PC is kept from sleeping while the window is open.
+    awake: bool,
+    /// Why the black screen didn't start.
+    problem: String,
 }
 
 #[derive(Default)]
@@ -203,6 +217,15 @@ impl Dashboard {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(format!("This PC: {}", self.pc)).color(DIM));
+                let awake = ui.checkbox(&mut self.awake, "Keep awake");
+                if awake.on_hover_text("Stops this PC from going to sleep while this window is open").changed() {
+                    awake::keep(self.awake, false);
+                }
+                let dark = ui.button("Black screen").on_hover_text("Press Esc or click to get the screen back");
+                if dark.clicked() {
+                    let result = awake::black_screen(false);
+                    self.problem = result.err().map(|problem| problem.to_string()).unwrap_or_default();
+                }
                 if !self.game.is_empty() {
                     let sync = ui.button("Get latest").on_hover_text("Bring this PC's main folder up to date");
                     if sync.clicked() {
@@ -216,6 +239,9 @@ impl Dashboard {
         });
         if !found.notice.is_empty() {
             ui.label(RichText::new(&found.notice).color(if found.failed { RED } else { GREEN }));
+        }
+        if !self.problem.is_empty() {
+            ui.label(RichText::new(&self.problem).color(RED));
         }
         if self.form.open {
             self.form(ui);
