@@ -1,0 +1,32 @@
+# Tests every push. A push to main also publishes crew.exe, which is what
+# "crew update" and the install command in the README download.
+name: release
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: write
+
+env:
+  # puts the C runtime inside crew.exe, so a fresh PC needs nothing extra
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup update stable --no-self-update
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: publish crew.exe
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "build-${{ github.run_number }}" target/release/crew.exe
+          --target "$GITHUB_SHA" --title "crew build ${{ github.run_number }}" --generate-notes
