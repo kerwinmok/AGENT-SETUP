@@ -214,7 +214,8 @@ fn branch_name(task: &Task) -> String {
 fn make_folder(repo: &Path, board: &Board, task: &Task) -> Result<(String, u16)> {
     let folder = format!("{}/.crew/{}", repo.display(), task.id);
     let branch = branch_name(task);
-    if !Path::new(&folder).exists() {
+    // an empty folder can be left over from last time, so look for git's own file in it
+    if !Path::new(&folder).join(".git").exists() {
         fetch(repo, &board.base)?;
         let on_github = !git(repo, &["ls-remote", "--heads", "origin", &branch])?.is_empty();
         if on_github {
@@ -459,7 +460,10 @@ impl Job {
     }
 
     fn remove_folder(&self, branch: &str, notes: &mut Vec<String>) -> Result<()> {
-        if try_git(self.repo(), &["worktree", "remove", &self.folder])?.ok {
+        let removed = try_git(self.repo(), &["worktree", "remove", &self.folder])?.ok;
+        // Windows keeps a folder that a terminal is still inside, but by then it is empty
+        let empty = || fs::read_dir(&self.folder).is_ok_and(|mut files| files.next().is_none());
+        if removed || empty() {
             try_git(self.repo(), &["branch", "-D", branch])?;
         } else {
             // usually Rojo or Studio still has a file open
