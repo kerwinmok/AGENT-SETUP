@@ -95,6 +95,9 @@ fn talk_to_github(inbox: &Receiver<Order>, shared: &Mutex<Found>, window: &egui:
         let repos = local::load().map(|config| config.repos).unwrap_or_default();
         let mut boards = BTreeMap::new();
         for repo in repos {
+            if !Path::new(&repo).exists() {
+                continue; // the game's folder was deleted or moved
+            }
             let board = read(Path::new(&repo)).map(|(board, _)| board).map_err(|problem| problem.to_string());
             boards.insert(repo, board);
         }
