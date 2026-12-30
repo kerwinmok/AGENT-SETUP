@@ -327,6 +327,26 @@ fn messages_arrive_once_and_not_at_the_sender() {
 }
 
 #[test]
+fn messages_in_one_game_do_not_hide_those_in_another() {
+    let (_world, first) = World::new();
+    let (other_world, writer) = World::new();
+    // the same PC and the same chat, but in the other game
+    let game = other_world.clone_game("here").game;
+    let first_there = Pc { name: "first".into(), home: first.home.clone(), game, session: first.session.clone() };
+    first_there.ok(&["join", "."]);
+    for text in ["one", "two", "three"] {
+        first.ok(&["say", text]);
+    }
+    let same_pc = Pc { session: "chat-reader".into(), ..first };
+    let there = Pc { session: "chat-reader".into(), ..first_there };
+    assert!(same_pc.ok(&["board"]).contains("three"));
+    writer.ok(&["say", "hello from the other game"]);
+    assert!(there.ok(&["board"]).contains("hello from the other game"));
+    assert!(!there.ok(&["board"]).contains("hello from the other game"), "and only once");
+    assert!(!same_pc.ok(&["board"]).contains("three"));
+}
+
+#[test]
 fn setup_keeps_other_settings_and_can_be_undone() {
     let (_world, first) = World::new();
     let settings = first.home.join("claude/settings.json");

@@ -157,9 +157,10 @@ fn main() -> ExitCode {
 fn run(command: Cmd) -> Result<()> {
     match command {
         Cmd::Board => {
-            let (board, _) = read(&here()?)?;
+            let repo = here()?;
+            let (board, _) = read(&repo)?;
             println!("{}", work::describe(&board));
-            show_messages(&board)?;
+            show_messages(&board, &repo)?;
         }
         Cmd::Add { title, files, after, notes } => {
             let (id, clashes) = work::add(&here()?, &title, &files, &after, &notes)?;
@@ -260,18 +261,18 @@ fn next(wanted: Option<u32>, wait: u64) -> Result<()> {
         println!("Someone already started this. Read the commits on this branch first.");
     }
     println!("Only edit inside that folder. Commit there, then run crew done from it.");
-    show_messages(&taken.board)
+    show_messages(&taken.board, &repo)
 }
 
-fn show_messages(board: &Board) -> Result<()> {
+fn show_messages(board: &Board, repo: &Path) -> Result<()> {
     let reader = local::reader();
-    let new = local::load()?.unread(board, &reader);
+    let new = local::load()?.unread(board, repo, &reader);
     if !new.is_empty() {
         println!("\nMessages:");
         for message in &new {
             println!("[{}] {}", message.from, message.text);
         }
-        local::mark_read(board, &reader)?;
+        local::mark_read(board, repo, &reader)?;
     }
     Ok(())
 }
