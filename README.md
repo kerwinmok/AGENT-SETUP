@@ -62,6 +62,7 @@ Run the last one on two PCs and they split the work. **Crew** on the desktop sho
 | `crew sync` | Bring the main folder up to date |
 | `crew image "gold coin icon" --out coin.png --size 512` | Make an image with Gemini |
 | `crew ask "Where is damage calculated?"` | Ask Gemini about the code |
+| `crew dark` | Make the screens black and keep this PC awake |
 | `crew update` | Get the newest crew |
 | `crew setup --remove` | Disconnect crew from Claude Code |
 
@@ -72,6 +73,14 @@ Set this once on every PC, in the Claude app:
 - **Stop most questions:** pick **Auto** in the mode menu under the message box. Claude then checks risky actions itself and asks you far less. The app remembers the mode for each folder.
 - **Answer from your phone:** in Settings > Code, turn on **Connect new sessions to Remote Control**. Your sessions then show up in the Claude app on your phone, if it uses the same account. The PC must stay on with the app open.
 - **Bypass permissions** never asks at all. Use it only on a PC with nothing on it that you'd mind losing.
+- **Windows' own admin prompts** still need you at the PC. Install tools that need admin rights once, during setup, so agents don't run into them later.
+
+## Leave a PC running
+
+- **Keep awake:** the PC doesn't go to sleep by itself while the dashboard is open. Untick **Keep awake** to allow it again.
+- **Black screen:** the button in the dashboard, or `crew dark`, covers every monitor in black and keeps the PC awake. Press Esc or click to get the screen back.
+- **It isn't a lock.** With other people around, press Win+L instead. Agents keep working on a locked PC, except in tasks that control the screen.
+- **Closing the lid or pressing the power button** still puts a laptop to sleep. Keep it plugged in too, because some laptops go to sleep on battery anyway.
 
 ## Good to know
 
