@@ -279,6 +279,23 @@ fn another_pc_can_carry_on_with_dropped_work() {
 }
 
 #[test]
+fn a_task_can_be_taken_again_after_dropping_it_from_inside_its_folder() {
+    let (_world, first) = World::new();
+    first.ok(&["add", "a", "--files", "src/a.luau"]);
+    first.ok(&["next"]);
+    let folder = first.task_folder(1);
+    // a terminal that stays in the folder: Windows won't delete it, only empty it
+    let mut terminal = first.command(&folder).arg("hook").stdin(Stdio::piped()).spawn().unwrap();
+    first.ok(&["drop"]);
+    assert_eq!(git(&first.game, &["branch", "--list", "crew/*"]), "", "the local branch is cleaned up");
+    first.ok(&["next"]);
+    terminal.kill().unwrap();
+    terminal.wait().unwrap();
+    assert!(folder.join("src/a.luau").exists(), "the folder has the game in it");
+    assert_eq!(git(&folder, &["branch", "--show-current"]), "crew/1-a");
+}
+
+#[test]
 fn an_agent_that_lost_its_task_is_stopped() {
     let (world, first) = World::new();
     let second = world.pc("second");
