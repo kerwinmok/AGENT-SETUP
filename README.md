@@ -1,1 +1,84 @@
 # AGENT-SETUP
+
+`crew` lets coding agents on several PCs work on the same Roblox game at the same time without overwriting each other. It is one Rust program with a small dashboard.
+
+## How it works
+
+- Every game has a **task board**, stored in the game's own GitHub repo. There is no server to run.
+- A task lists the files it may change. Two tasks that share a file never run at the same time, everything else runs in parallel.
+- Each agent works in **its own copy** of the game, on its own branch and its own Rojo port.
+- `crew done` brings in everyone else's work, checks that the game still builds, and merges. If two PCs finish at the same moment, one goes first and the other tries again by itself.
+- Claude Code hooks (checks that run before and after each edit) refuse an edit to a file that another agent holds, and deliver messages between agents.
+
+## Set up a PC
+
+Do this once on every PC. You need [Git](https://git-scm.com), signed in to GitHub, and the Claude desktop app.
+
+1. Install crew. Give every PC its own name, like `home-pc` or `yoga`.
+
+   ```powershell
+   curl.exe -fL -o "$env:TEMP\crew.exe" https://github.com/kerwinmok/AGENT-SETUP/releases/latest/download/crew.exe
+   ```
+   ```powershell
+   & "$env:TEMP\crew.exe" setup --name home-pc
+   ```
+
+2. Install what it says is missing. Rojo is needed for Roblox games, and Antigravity (`agy`) only for Gemini.
+3. Restart the Claude app.
+
+## Share a game
+
+On the first PC, in the game's folder. `dev` is the branch that finished tasks go into:
+
+```powershell
+crew init --base dev
+```
+
+On every other PC, clone the game, then in its folder:
+
+```powershell
+crew join .
+```
+
+## Use it
+
+Open the game in Claude Code and talk normally:
+
+- "Plan tasks for my PCs: a shop, a third boss and street gangs"
+- "Take the next task"
+- "Keep working through the board until it's empty"
+
+Run the last one on two PCs and they split the work. **Crew** on the desktop shows who is doing what.
+
+| Command | What it does |
+|---|---|
+| `crew board` | Show all tasks and messages |
+| `crew add "Shop window" --files src/client/ShopView.luau` | Add a task (`--after 3` makes it wait for task 3) |
+| `crew next` | Take the next task that clashes with nobody |
+| `crew done` | Check and merge the task |
+| `crew drop` | Give the task back and keep its commits |
+| `crew free 4` | Take task 4 back from a PC that is off |
+| `crew say "..."` | Message every agent |
+| `crew sync` | Bring the main folder up to date |
+| `crew image "gold coin icon" --out coin.png --size 512` | Make an image with Gemini |
+| `crew ask "Where is damage calculated?"` | Ask Gemini about the code |
+| `crew update` | Get the newest crew |
+| `crew setup --remove` | Disconnect crew from Claude Code |
+
+## Good to know
+
+- **Studio:** use one Studio window per agent, with a place file from that agent's own folder. Don't sync two agents into one Team Create place.
+- **Files that can't be merged**, like `.rbxl` and images, must be listed in the task.
+- **Gemini** can't run commands or change files, and `crew ask` blocks the rest of your user folder. What it reads goes to Google.
+- **A PC that goes off** keeps its task until you press "Take back" in the dashboard.
+
+## Build it yourself
+
+```powershell
+cargo test
+```
+```powershell
+cargo build --release
+```
+
+On Windows this works best with Rust's `msvc` version. With the `gnu` version, some MSYS2 linkers crash with `ld returned 116`. Using LLD instead (`RUSTFLAGS="-C link-arg=-fuse-ld=lld"`) avoids that.
