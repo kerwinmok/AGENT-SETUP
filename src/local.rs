@@ -19,7 +19,7 @@ pub struct Config {
     pub repos: Vec<String>,
     /// Task folder -> what it is for.
     pub trees: BTreeMap<String, Tree>,
-    /// (chat, last message it has seen), oldest first.
+    /// (chat and game, last message it has seen), oldest first. Every game counts from 1.
     pub read: Vec<(String, u64)>,
     /// Game -> when a hook last fetched its board.
     pub looked: BTreeMap<String, u64>,
@@ -126,8 +126,9 @@ impl Config {
     }
 
     /// Messages this chat hasn't seen. A new chat gets the last 12 hours.
-    pub fn unread(&self, board: &Board, reader: &str) -> Vec<Message> {
-        let last = self.read.iter().find(|(name, _)| name == reader).map(|(_, id)| *id);
+    pub fn unread(&self, board: &Board, repo: &Path, reader: &str) -> Vec<Message> {
+        let place = place(repo, reader);
+        let last = self.read.iter().find(|(name, _)| *name == place).map(|(_, id)| *id);
         let fresh = |message: &&Message| match last {
             Some(id) => message.id > id,
             None => now().saturating_sub(message.at) < 12 * 3600,
@@ -140,10 +141,15 @@ impl Config {
     }
 }
 
-pub fn mark_read(board: &Board, reader: &str) -> Result<()> {
+fn place(repo: &Path, reader: &str) -> String {
+    format!("{reader} {}", repo.display())
+}
+
+pub fn mark_read(board: &Board, repo: &Path, reader: &str) -> Result<()> {
+    let place = place(repo, reader);
     edit(|config| {
-        config.read.retain(|(name, _)| name != reader);
-        config.read.push((reader.to_string(), board.next_message - 1));
+        config.read.retain(|(name, _)| *name != place);
+        config.read.push((place, board.next_message - 1));
         let extra = config.read.len().saturating_sub(60);
         config.read.drain(..extra);
     })
