@@ -3,8 +3,9 @@
 //! Our server only listens inside this PC. Tailscale passes on what your other devices
 //! send, encrypted, so no port is opened to the internet or to the wifi you're on.
 
-use std::io::Read;
-use std::path::Path;
+use std::env;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +15,14 @@ use serde_json::Value;
 
 use crate::board::{Result, fail, quiet};
 
-const PROGRAM: &str = r"C:\Program Files\Tailscale\tailscale.exe";
+/// Tests set CREW_TAILSCALE to a program that only pretends.
+fn program() -> PathBuf {
+    if let Some(pretend) = env::var_os("CREW_TAILSCALE") {
+        return pretend.into();
+    }
+    let programs = env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+    Path::new(&programs).join(r"Tailscale\tailscale.exe")
+}
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum Tailscale {
@@ -37,7 +45,7 @@ pub struct Device {
 }
 
 pub fn look() -> Tailscale {
-    if !Path::new(PROGRAM).exists() {
+    if !program().exists() {
         return Tailscale::Missing;
     }
     match run(&["status", "--json"]) {
@@ -68,6 +76,22 @@ fn understand(text: &str) -> Tailscale {
     Tailscale::On { address: own, others }
 }
 
+/// Open the sign-in page in the browser. Doesn't wait until you're done.
+pub fn sign_in() -> Result<()> {
+    let mut child = quiet(Command::new(program()).arg("up")).stdin(Stdio::null()).stderr(Stdio::piped()).spawn()?;
+    let lines = BufReader::new(child.stderr.take().expect("we asked for a pipe")).lines();
+    thread::spawn(move || {
+        // Tailscale only prints the address of that page
+        for line in lines.map_while(|line| line.ok()) {
+            if let Some(address) = line.split_whitespace().find(|word| word.starts_with("https://")) {
+                let _ = Command::new("explorer").arg(address).spawn();
+            }
+        }
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 /// Let your other devices reach the server on this port. Tailscale remembers it.
 pub fn share(port: u16) -> Result<()> {
     run(&["serve", "--bg", "--http=80", &format!("http://127.0.0.1:{port}")]).map(drop)
@@ -80,7 +104,7 @@ pub fn stop_sharing() -> Result<()> {
 /// Run a command, but give up after a while: Tailscale may wait for an answer in a browser.
 fn run(args: &[&str]) -> Result<String> {
     let mut child =
-        quiet(Command::new(PROGRAM).args(args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        quiet(Command::new(program()).args(args)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     // read while it runs, because it would stop and wait once the pipe is full
     fn reader(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<String> {
         thread::spawn(move || {
