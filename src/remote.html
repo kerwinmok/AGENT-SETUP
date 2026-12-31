@@ -100,6 +100,83 @@ let pointer = null;                       // where the PC's mouse is, from 0 to 
 const say = message => { if (socket?.readyState === 1) socket.send(JSON.stringify(message)); };
 const limit = (value, low, high) => Math.min(Math.max(value, low), high);
 
+// --- connecting -------------------------------------------------------------------------
+
+function deviceName() {
+  const text = navigator.userAgent;
+  for (const name of ["iPhone", "iPad", "Android", "Windows", "Macintosh", "Linux"])
+    if (text.includes(name)) return { Windows: "Windows PC", Macintosh: "Mac", Linux: "Linux PC", Android: "Android phone" }[name] ?? name;
+  return "Device";
+}
+
+async function connect(code) {
+  $("wrong").textContent = "";
+  try {
+    const answer = await fetch("/connect", { method: "POST", body: JSON.stringify({ code, name: deviceName() }) });
+    if (answer.ok) return start();
+    $("wrong").textContent = "That code is wrong or too old. Get a new one on the PC.";
+  } catch {
+    $("wrong").textContent = "Can't reach the PC. Is Tailscale on?";
+  }
+}
+
+$("connect").addEventListener("submit", event => {
+  event.preventDefault();
+  connect($("code").value);
+});
+
+async function getState() {
+  const answer = await fetch("/state");
+  if (answer.status === 401) return null;
+  return answer.json();
+}
+
+async function start() {
+  let state;
+  try { state = await getState(); }
+  catch { setTimeout(start, 3000); return; }
+  $("connect").hidden = !!state;
+  $("desk").hidden = !state;
+  if (!state) return;
+  document.title = state.pc;
+  showWaiting(state.waiting);
+  showPcs(state);
+  open();
+}
+
+function showWaiting(list) {
+  $("waiting").hidden = !list.length;
+  $("waiting").replaceChildren(...list.map(item => {
+    const line = document.createElement("div"), place = document.createElement("b");
+    place.textContent = item.where + ": ";
+    line.append(place, item.text);
+    return line;
+  }));
+  place();
+}
+
+async function showPcs(state) {
+  const box = $("pcs");
+  const add = (name, address) => box.add(new Option(name, address));
+  box.replaceChildren();
+  add(state.pc, "");
+  await Promise.all(state.pcs.map(async pc => {
+    try {
+      const answer = await fetch(`http://${pc.address}/hello`, { signal: AbortSignal.timeout(4000) });
+      add((await answer.json()).crew, pc.address);
+    } catch { /* that PC doesn't run crew */ }
+  }));
+}
+$("pcs").addEventListener("change", event => { if (event.target.value) location.href = `http://${event.target.value}/`; });
+
+setInterval(async () => {
+  if (document.hidden || $("desk").hidden) return;
+  try {
+    const state = await getState();
+    if (state) showWaiting(state.waiting);
+  } catch { /* the picture already says that the connection is gone */ }
+}, 5000);
+
 </script>
 </body>
 </html>
