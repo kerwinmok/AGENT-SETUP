@@ -398,6 +398,62 @@ stage.addEventListener("wheel", event => {
   say({ do: "scroll", up: Math.round(-event.deltaY * step * 1.2), right: Math.round(event.deltaX * step * 1.2) });
 }, { passive: false });
 
+// --- typing -----------------------------------------------------------------------------
+
+// with a real keyboard: click the picture, then just type
+stage.addEventListener("keydown", event => {
+  const { key, ctrlKey: ctrl, altKey: alt, shiftKey: shift, metaKey: win } = event;
+  if (["Control", "Alt", "Shift", "Meta", "AltGraph", "Dead", "Process"].includes(key)) return;
+  event.preventDefault();
+  const altGr = event.getModifierState("AltGraph");
+  if ([...key].length === 1 && (altGr || !(ctrl || alt || win))) say({ do: "type", text: key });
+  else say({ do: "key", name: key, ctrl, alt, shift, win });
+});
+
+$("typing").addEventListener("submit", event => {
+  event.preventDefault();
+  const text = $("text").value;
+  // sending nothing presses Enter, which is what you want after a message anyway
+  if (text) say({ do: "type", text }); else say({ do: "key", name: "Enter" });
+  $("text").value = "";
+});
+
+// what you type is never stored, but with "Hide" nobody can read it off your phone either
+$("hide").onpointerdown = event => event.preventDefault();
+$("hide").onclick = () => {
+  const hidden = $("text").type === "text";
+  $("text").type = hidden ? "password" : "text";
+  $("text").placeholder = hidden ? "Password, then send" : "Type here, then send";
+  $("hide").setAttribute("aria-pressed", hidden);
+};
+
+const KEYS = [
+  ["Enter", { name: "Enter" }], ["Esc", { name: "Escape" }], ["⌫", { name: "Backspace" }, "Backspace"], ["Tab", { name: "Tab" }],
+  ["↑", { name: "ArrowUp" }, "Up"], ["↓", { name: "ArrowDown" }, "Down"], ["←", { name: "ArrowLeft" }, "Left"], ["→", { name: "ArrowRight" }, "Right"],
+  ["Copy", { name: "c", ctrl: true }], ["Paste", { name: "v", ctrl: true }], ["Undo", { name: "z", ctrl: true }], ["Select all", { name: "a", ctrl: true }],
+  ["Alt+Tab", { name: "Tab", alt: true }], ["Windows", { name: "Meta" }], ["Desktop", { name: "d", win: true }],
+  ["Open Claude", { do: "claude" }],
+];
+$("keys").replaceChildren(...KEYS.map(([label, key, name]) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  if (name) button.setAttribute("aria-label", name);
+  button.onpointerdown = event => event.preventDefault(); // keeps the phone's keyboard open
+  button.onclick = () => say({ do: "key", ...key });  // "Open Claude" brings its own "do"
+  return button;
+}));
+
+// --- begin ------------------------------------------------------------------------------
+
+const code = location.hash.slice(1);
+history.replaceState(null, "", "/");
+getState().then(state => {
+  if (state || !code) return start(); // already connected, so save the code for another device
+  $("connect").hidden = false;
+  $("code").value = code;
+  connect(code);
+}, start);
 </script>
 </body>
 </html>
