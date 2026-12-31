@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#14171a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Crew</title>
+<style>
+  :root { --back: #14171a; --card: #1f2327; --line: #343a40; --text: #e2e5e8; --dim: #9aa2aa; --green: #62be78; --amber: #e0a84a; --red: #e2685c; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--back); color: var(--text); font: 16px/1.4 system-ui, sans-serif; overscroll-behavior: none; }
+  body { display: flex; flex-direction: column; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  [hidden] { display: none !important; }
+  button, input, select { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; min-height: 44px; padding: 0 14px; }
+  button { cursor: pointer; touch-action: manipulation; white-space: nowrap; }
+  button:active, button[aria-pressed="true"] { background: var(--line); }
+  button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+  .row { display: flex; gap: 8px; align-items: center; padding: 8px; }
+  .scroll { overflow-x: auto; scrollbar-width: none; }
+  .grow { flex: 1; min-width: 0; }
+
+  #connect { margin: auto; padding: 24px; max-width: 360px; width: 100%; }
+  #connect h1 { font-size: 20px; margin: 0 0 8px; }
+  #connect p { color: var(--dim); margin: 0 0 16px; }
+  #code { width: 100%; font: 26px ui-monospace, monospace; letter-spacing: 3px; text-align: center; text-transform: uppercase; min-height: 56px; margin-bottom: 12px; }
+  #connect button { width: 100%; background: var(--green); border-color: var(--green); color: #0d1a11; font-weight: 600; }
+  #wrong { color: var(--red); min-height: 24px; margin-top: 12px; }
+
+  #desk { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+  #pcs { max-width: 45vw; }
+  #light { width: 10px; height: 10px; border-radius: 50%; background: var(--red); flex: none; }
+  #light.on { background: var(--green); }
+  #waiting { border-top: 1px solid var(--line); padding: 8px 12px; color: var(--amber); max-height: 25vh; overflow-y: auto; }
+  #waiting b { font-weight: 600; }
+  #stage { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; background: #0b0d0f; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; outline: none; }
+  #picture { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  #mouse { position: absolute; left: 0; top: 0; width: 18px; height: 18px; margin: -9px 0 0 -9px; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1.5px #000; pointer-events: none; }
+  #notice { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 24px; color: var(--dim); background: #0b0d0fd9; }
+  #help { padding: 4px 12px 12px; color: var(--dim); }
+  #help td { padding: 2px 14px 2px 0; }
+  #help td:first-child { color: var(--text); }
+</style>
+</head>
+<body>
+
+<form id="connect" hidden>
+  <h1>Connect this device</h1>
+  <p>On the PC, open Crew, press <b>Remote control</b> and then <b>Connect a device</b>.</p>
+  <label for="code" hidden>Code</label>
+  <input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="9" placeholder="ABCD 2345" aria-label="Code">
+  <button>Connect</button>
+  <div id="wrong" role="alert"></div>
+</form>
+
+<main id="desk" hidden>
+  <div class="row">
+    <span id="light" title="Not connected"></span>
+    <select id="pcs" aria-label="PC"></select>
+    <select id="screens" aria-label="Screen" hidden></select>
+    <span class="grow"></span>
+    <button id="fit">Fit</button>
+    <button id="helper" aria-pressed="false" aria-label="Help">?</button>
+  </div>
+  <div id="waiting" hidden></div>
+  <div id="help" hidden>
+    <table>
+      <tr><td>Tap</td><td>Click</td></tr>
+      <tr><td>Hold</td><td>Right-click</td></tr>
+      <tr><td>Hold, then move</td><td>Drag</td></tr>
+      <tr><td>Slide one finger</td><td>Scroll</td></tr>
+      <tr><td>Two fingers</td><td>Zoom and move the view</td></tr>
+    </table>
+  </div>
+  <div id="stage" tabindex="0" aria-label="The PC's screen">
+    <canvas id="picture"></canvas>
+    <div id="mouse" hidden></div>
+    <div id="notice">Connecting...</div>
+  </div>
+  <form id="typing" class="row">
+    <input id="text" class="grow" placeholder="Type here, then send" autocomplete="off" aria-label="Text to type on the PC">
+    <button type="button" id="hide" aria-pressed="false" title="For passwords">Hide</button>
+    <button>Send</button>
+  </form>
+  <div class="row scroll" id="keys" style="padding-top: 0"></div>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const [stage, canvas, mouse, notice] = ["stage", "picture", "mouse", "notice"].map($);
+const paper = canvas.getContext("2d");
+
+let socket = null, retry = 0;
+let screens = [], screen_ = 0, locked = false;
+let view = { zoom: 1, x: 0, y: 0 };       // zoom 1 shows the whole screen
+let pointer = null;                       // where the PC's mouse is, from 0 to 1
+
+const say = message => { if (socket?.readyState === 1) socket.send(JSON.stringify(message)); };
+const limit = (value, low, high) => Math.min(Math.max(value, low), high);
+
+</script>
+</body>
+</html>
