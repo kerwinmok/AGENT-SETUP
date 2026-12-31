@@ -31,6 +31,9 @@ When the user wants something big built in parallel, read the code first, then a
 
 `crew board` shows everything. A task marked silent for a long time may belong to a PC that is off. Ask the user before `crew free <number>`.
 
+## Remote control
+The dashboard lets the user see and use this PC from their phone. That is only for the user. Never make or read a code, connect a device, or change `remote`, `devices` or `pairing` in `~/.crew/config.json`.
+
 ## Give work to Gemini
 Gemini has its own quota, so it saves Claude's. Prefer it for:
 - **Images:** `crew image "flat icon of a gold coin, plain white background" --out assets/icons/coin.png --size 512`. Look at the result before you use it. Uploading to Roblox needs the user's yes.
