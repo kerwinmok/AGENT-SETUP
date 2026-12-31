@@ -12,19 +12,22 @@
 
 ## Set up a PC
 
-Do this once on every PC. You need [Git](https://git-scm.com), signed in to GitHub, and the Claude desktop app.
+Do this once on every PC, sitting at it:
 
-1. Install crew. Give every PC its own name, like `home-pc` or `yoga`.
+1. Open PowerShell (press Start and type `powershell`), paste this and press Enter:
 
    ```powershell
-   curl.exe -fL -o "$env:TEMP\crew.exe" https://github.com/kerwinmok/AGENT-SETUP/releases/latest/download/crew.exe
-   ```
-   ```powershell
-   & "$env:TEMP\crew.exe" setup --name home-pc
+   irm https://raw.githubusercontent.com/kerwinmok/AGENT-SETUP/main/install.ps1 | iex
    ```
 
-2. Install what it says is missing. Rojo is needed for Roblox games, and Antigravity (`agy`) only for Gemini.
-3. Restart the Claude app.
+   It asks for a name, like `home-pc`, and installs Git, [Tailscale](https://tailscale.com) and Crew. Say yes when Windows asks.
+2. Your browser opens. Sign in to Tailscale with **the same account on every PC**.
+3. In the Crew window that opens, tick **Let my devices see and use this PC** and choose a password. Use the same one on all your PCs.
+4. Restart the Claude app.
+
+For your phone, get the Tailscale app from its app store and sign in with that same account.
+
+To work on games together, the PC also needs the Claude desktop app and Git signed in to GitHub. Roblox games need Rojo (`winget install Rojo.Rojo`), and Gemini needs Antigravity (`agy`).
 
 ## Share a game
 
@@ -75,10 +78,42 @@ Set this once on every PC, in the Claude app:
 - **Bypass permissions** never asks at all. Use it only on a PC with nothing on it that you'd mind losing.
 - **Windows' own admin prompts** still need you at the PC. Install tools that need admin rights once, during setup, so agents don't run into them later.
 
+## Use a PC from your phone
+
+See and use any of your PCs from your phone or another PC. This is for the questions that only show up on the PC itself, like Claude asking to use an app.
+
+**Connect:** after the setup above, open `http://home-pc` (the name of that PC) in the browser of your phone or another PC, and type your password. You only type it once per device. Add the page to your phone's home screen to find it again.
+
+**How it works:** Tailscale puts your own devices in one private network, wherever they are. Crew runs on each PC and shows its screen as a web page that only that network can open. So it works from any wifi or mobile data, nothing is open to the internet, and there is no server of ours in between.
+
+**Use it:**
+
+| On the phone | On the PC |
+|---|---|
+| Tap | Click |
+| Hold | Right-click |
+| Hold, then move | Drag |
+| Slide one finger | Scroll |
+| Two fingers | Zoom and move the view |
+
+From another PC, use the mouse and keyboard as usual. The menu at the top switches between your PCs. The page also shows which chats wait for your permission.
+
+**Claude signed you out?** Remote control doesn't need Claude, so it keeps working:
+
+1. Press **Open Claude** at the end of the row of keys, then sign in with Google on the PC's screen.
+2. If Google wants your password, press **Hide** next to the text box before you type it.
+3. If Google asks for more proof, answer it on your phone as usual.
+
+It goes faster if the PC's browser stays signed in to Google. Then you only pick your account.
+
+**What it can't do:** show the lock screen or Windows' own admin prompts. Use the black screen instead of Win+L on a PC you want to reach. After a restart, someone has to sign in to Windows first.
+
+**Who can get in:** only devices in your Tailscale account that know your password, or a code from the dashboard that works once. After 5 wrong tries, nobody can try for 15 minutes. Lost your phone? Press **Remove** next to it in the dashboard, and remove it from your Tailscale account too.
+
 ## Leave a PC running
 
 - **Keep awake:** the PC doesn't go to sleep by itself while the dashboard is open. Untick **Keep awake** to allow it again.
-- **Black screen:** the button in the dashboard, or `crew dark`, covers every monitor in black and keeps the PC awake. Press Esc or click to get the screen back.
+- **Black screen:** the button in the dashboard, or `crew dark`, covers every monitor in black and keeps the PC awake. Press Esc or click to get the screen back. Your phone still sees and uses what is behind it.
 - **It isn't a lock.** With other people around, press Win+L instead. Agents keep working on a locked PC, except in tasks that control the screen.
 - **Closing the lid or pressing the power button** still puts a laptop to sleep. Keep it plugged in too, because some laptops go to sleep on battery anyway.
 

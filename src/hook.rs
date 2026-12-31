@@ -4,8 +4,9 @@
 //! - after an action:    every few minutes, tell the board we're alive and bring messages
 //! - on a new prompt:    bring messages
 //! - on a new chat:      say that this game uses crew
+//! - when Claude asks for permission: remember it, so your phone can show who waits
 //!
-//! Outside the games that joined crew, all of this does nothing.
+//! Outside the games that joined crew, only the last one does something.
 
 use std::io::stdin;
 use std::path::Path;
@@ -15,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::board::{Board, NO_LOGIN_WINDOW, Problem, Result, State, cached, change, now, overlap, read};
-use crate::local::{self, Config, inner_name};
+use crate::local::{self, Config, Waiting, inner_name};
 use crate::work::Job;
 
 /// Seconds between looks at the board while an agent works.
@@ -33,12 +34,15 @@ struct Event {
     cwd: String,
     #[serde(default)]
     tool_input: Value,
+    #[serde(default)]
+    message: String,
 }
 
 pub fn run() -> Result<()> {
     NO_LOGIN_WINDOW.store(true, Ordering::Relaxed);
     let event: Event = serde_json::from_reader(stdin())?;
     let config = local::load()?;
+    remember_waiting(&event, &config)?;
     if config.repos.is_empty() {
         return Ok(());
     }
@@ -54,6 +58,23 @@ pub fn run() -> Result<()> {
     if let Some(mut answer) = answer {
         answer["hookEventName"] = json!(event.hook_event_name);
         println!("{}", json!({"hookSpecificOutput": answer}));
+    }
+    Ok(())
+}
+
+/// Claude tells us when it needs an answer, but not when it got one. So the chat counts as
+/// waiting until it does anything else.
+fn remember_waiting(event: &Event, config: &Config) -> Result<()> {
+    let chat = local::short(&event.session_id);
+    if event.hook_event_name == "Notification" {
+        let place = Path::new(&event.cwd).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let text = event.message.chars().take(200).collect();
+        local::edit(|config| {
+            config.waiting.retain(|_, item| now().saturating_sub(item.at) < 24 * 3600);
+            config.waiting.insert(chat, Waiting { place, text, at: now() })
+        })?;
+    } else if config.waiting.contains_key(&chat) {
+        local::edit(|config| config.waiting.remove(&chat))?;
     }
     Ok(())
 }
