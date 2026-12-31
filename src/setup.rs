@@ -8,16 +8,18 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use crate::board::{Problem, Result, fail, quiet};
-use crate::local;
+use crate::{local, remote};
 
 const DOWNLOAD: &str = "https://github.com/kerwinmok/AGENT-SETUP/releases/latest/download/crew.exe";
 /// include_str! puts the file's text inside the program, so there is only one file to download.
 const SKILL: &str = include_str!("../skill/SKILL.md");
 
 /// Which moments we want Claude Code to call us at, and for which tools.
-const HOOKS: [(&str, Option<&str>); 4] = [
+const HOOKS: [(&str, Option<&str>); 6] = [
     ("PreToolUse", Some("Edit|Write|NotebookEdit")),
-    ("PostToolUse", Some("Edit|Write|Bash|PowerShell")),
+    ("PostToolUse", Some("Edit|Write|Bash|PowerShell|mcp__computer-use__.*")),
+    ("Notification", Some("permission_prompt|elicitation_dialog|agent_needs_input")),
+    ("Stop", None),
     ("UserPromptSubmit", None),
     ("SessionStart", None),
 ];
@@ -152,6 +154,23 @@ fn windows_extras(program: &Path) -> Result<()> {
     )
 }
 
+/// Start the remote control server when you sign in to Windows, or stop doing so.
+pub fn start_with_windows(on: bool) -> Result<()> {
+    if !is_real() {
+        return Ok(());
+    }
+    let script = if on {
+        r"$link = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Startup') + '\Crew remote.lnk')
+        $link.TargetPath = $env:CREW_FOLDER + '\crew.exe'
+        $link.Arguments = 'remote'
+        $link.WindowStyle = 7
+        $link.Save()"
+    } else {
+        r"Remove-Item ([Environment]::GetFolderPath('Startup') + '\Crew remote.lnk') -ErrorAction SilentlyContinue"
+    };
+    powershell(script, &local::home().join("bin/crew.exe"))
+}
+
 fn powershell(script: &str, program: &Path) -> Result<()> {
     let folder = program.parent().expect("a file has a folder");
     let mut command = Command::new("powershell");
@@ -165,6 +184,9 @@ fn powershell(script: &str, program: &Path) -> Result<()> {
 
 pub fn remove() -> Result<()> {
     edit_hooks(None)?;
+    if local::load()?.remote {
+        remote::turn_off()?;
+    }
     let skill = claude_folder().join("skills/crew/SKILL.md");
     if skill.exists() {
         fs::remove_file(&skill)?;

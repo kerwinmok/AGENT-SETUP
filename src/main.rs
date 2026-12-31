@@ -6,7 +6,11 @@ mod board;
 mod gemini;
 mod hook;
 mod local;
+mod phone;
+mod remote;
+mod screen;
 mod setup;
+mod tailscale;
 mod work;
 
 use std::env;
@@ -106,6 +110,14 @@ enum Cmd {
         /// Used by the program itself
         #[arg(long, hide = true)]
         here: bool,
+    },
+    /// Used by the program itself: the server for your phone and other PCs
+    #[command(hide = true)]
+    Remote {
+        #[arg(long)]
+        here: bool,
+        #[arg(long, default_value_t = remote::PORT)]
+        port: u16,
     },
     /// Start a board for the game in this folder (once per game)
     Init {
@@ -218,6 +230,8 @@ fn run(command: Cmd) -> Result<()> {
         Cmd::Ask { question, model } => println!("{}", gemini::ask(&question, &model)?),
         Cmd::App { here } => app::open(here)?,
         Cmd::Dark { here } => awake::black_screen(here)?,
+        Cmd::Remote { here: true, port } => remote::serve(port)?,
+        Cmd::Remote { .. } => remote::start()?,
         Cmd::Init { base } => {
             let who = work::init(Path::new("."), &base)?;
             println!("Board ready. Finished tasks go into {base}, signed {} <{}>.", who.name, who.email);
