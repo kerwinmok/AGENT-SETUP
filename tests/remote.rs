@@ -13,6 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// SHA-256 of "ABCD2345", the code that these tests use.
 const CODE_HASH: &str = "a00d76646eba91b057841554d5c8334f498dc592ed744bce404f21fe271cd36e";
 
+const PASSWORD: &str = "correct horse 42";
+/// Argon2 of that password.
+const PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$/iVkkOwN1EwzBb0iyU7UNw$zEGBLYBvyBeFkyygcGe5Ro0DWTjp4CaKv7/4NXHrPgo";
+
 struct Server {
     program: Child,
     home: PathBuf,
@@ -41,7 +45,7 @@ impl Server {
         fs::create_dir_all(&home).unwrap();
         let until = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 600;
         let config = format!(
-            r#"{{"pc": "test-pc", "remote": true, "pairing": {{"hash": "{CODE_HASH}", "until": {until}, "wrong": 0}}}}"#
+            r#"{{"pc": "test-pc", "remote": true, "pairing": {{"hash": "{CODE_HASH}", "until": {until}}}, "password": "{PASSWORD_HASH}"}}"#
         );
         fs::write(home.join("config.json"), config).unwrap();
         let program = Command::new(env!("CARGO_BIN_EXE_crew"))
@@ -137,12 +141,24 @@ fn a_code_connects_one_device() {
 }
 
 #[test]
+fn the_password_connects_as_many_devices_as_you_like() {
+    let server = Server::new();
+    assert_eq!(server.connect(PASSWORD, "http://test-pc").status, 200);
+    assert_eq!(server.connect(PASSWORD, "http://test-pc").status, 200);
+    let config = server.config();
+    assert_eq!(config["devices"].as_array().unwrap().len(), 2);
+    assert!(!config["pairing"].is_null(), "the password must not use up the code");
+}
+
+#[test]
 fn guessing_codes_ends_quickly() {
     let server = Server::new();
-    for _ in 0..5 {
-        assert_eq!(server.connect("WRONG234", "http://test-pc").status, 403);
+    for wrong in ["WRONG234", "", "correct horse", "CORRECT HORSE 42", "x"] {
+        assert_eq!(server.connect(wrong, "http://test-pc").status, 403);
     }
-    assert_eq!(server.connect("ABCD2345", "http://test-pc").status, 403);
+    // now even the right ones have to wait
+    assert_eq!(server.connect("ABCD2345", "http://test-pc").status, 429);
+    assert_eq!(server.connect(PASSWORD, "http://test-pc").status, 429);
     assert!(server.config()["pairing"].is_null());
 }
 

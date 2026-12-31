@@ -29,6 +29,11 @@ pub struct Config {
     pub devices: Vec<Device>,
     /// A code from the dashboard that wasn't used yet.
     pub pairing: Option<Pairing>,
+    /// Your own password for connecting devices, only as a fingerprint.
+    pub password: Option<String>,
+    /// Wrong codes and passwords in a row, and until when nobody may try again.
+    pub wrong: u32,
+    pub blocked_until: u64,
     /// Chat -> what it needs from you.
     pub waiting: BTreeMap<String, Waiting>,
 }
@@ -46,7 +51,6 @@ pub struct Device {
 pub struct Pairing {
     pub hash: String,
     pub until: u64,
-    pub wrong: u32,
 }
 
 /// A chat that can't go on without you.

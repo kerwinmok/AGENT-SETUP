@@ -1,8 +1,8 @@
 //! Seeing and using this PC from your phone or another PC, through a web page.
 //!
 //! The server only listens inside this PC, and Tailscale brings your devices to it (see
-//! `tailscale.rs`). On top of that, every device must be connected once with a code from
-//! the dashboard. It then keeps a long secret as a cookie. We only store that secret's
+//! `tailscale.rs`). On top of that, every device must be connected once, with your password
+//! or a code from the dashboard. It then keeps a long secret as a cookie. We only store that secret's
 //! hash (a fingerprint that can't be turned back), so a leaked settings file lets nobody in.
 
 use std::env;
@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use argon2::password_hash::phc::PasswordHash;
+use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use image::codecs::jpeg::JpegEncoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +25,7 @@ use tungstenite::handshake::derive_accept_key;
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
-use crate::board::{Problem, Result, now, quiet};
+use crate::board::{Problem, Result, fail, now, quiet};
 use crate::local::{self, Device, Pairing};
 use crate::screen::{self, Button, Camera, Screen};
 use crate::tailscale::{self, Tailscale};
@@ -33,7 +35,10 @@ pub const PORT: u16 = 4747;
 const PAGE: &str = include_str!("remote.html");
 /// How long a code from the dashboard works.
 const CODE_LASTS: u64 = 10 * 60;
-const WRONG_CODES: u32 = 5;
+/// After this many wrong tries, nobody may try for a while.
+const WRONG_TRIES: u32 = 5;
+const BLOCKED_FOR: u64 = 15 * 60;
+pub const SHORTEST_PASSWORD: usize = 10;
 /// A year, in seconds.
 const REMEMBER: u64 = 365 * 24 * 3600;
 const CONNECTIONS: usize = 24;
@@ -84,29 +89,62 @@ fn secret(length: usize) -> Result<String> {
 /// Make a code that connects one device.
 pub fn new_code() -> Result<String> {
     let code = secret(8)?;
-    let pairing = Pairing { hash: hash(&code), until: now() + CODE_LASTS, wrong: 0 };
+    let pairing = Pairing { hash: hash(&code), until: now() + CODE_LASTS };
     local::edit(|config| config.pairing = Some(pairing))?;
     Ok(code)
 }
 
-/// Trade a code for a secret that the device keeps. None if the code is wrong.
-fn connect(code: &str, name: &str) -> Result<Option<String>> {
-    let code: String = code.to_uppercase().chars().filter(char::is_ascii_alphanumeric).collect();
+/// People pick shorter passwords than a computer would, so this uses Argon2. It is slow on
+/// purpose, which makes trying out millions of passwords take far too long.
+pub fn set_password(password: &str) -> Result<()> {
+    if password.chars().count() < SHORTEST_PASSWORD {
+        return fail(format!("use at least {SHORTEST_PASSWORD} characters"));
+    }
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes())
+        .map_err(|error| Problem::Other(format!("can't save the password: {error}")))?
+        .to_string();
+    local::edit(|config| config.password = Some(hash))
+}
+
+fn is_password(typed: &str, known: &str) -> bool {
+    PasswordHash::new(known).is_ok_and(|known| Argon2::default().verify_password(typed.as_bytes(), &known).is_ok())
+}
+
+enum Welcome {
+    /// The secret that the device keeps.
+    Come(String),
+    Wrong,
+    /// Too many wrong tries.
+    Later,
+}
+
+/// Trade a code or your password for a secret that the device keeps.
+fn connect(typed: &str, name: &str) -> Result<Welcome> {
+    let code: String = typed.to_uppercase().chars().filter(char::is_ascii_alphanumeric).collect();
     let token = secret(52)?;
     local::edit(|config| {
-        let pairing = config.pairing.as_mut().filter(|pairing| pairing.until > now())?;
-        if pairing.hash != hash(&code) {
-            pairing.wrong += 1;
-            if pairing.wrong >= WRONG_CODES {
-                config.pairing = None; // guessing is over, the dashboard must make a new one
-            }
-            return None;
+        if config.blocked_until > now() {
+            return Welcome::Later;
         }
-        config.pairing = None;
+        let by_code = config.pairing.as_ref().is_some_and(|made| made.until > now() && made.hash == hash(&code));
+        if !by_code && !config.password.as_ref().is_some_and(|known| is_password(typed, known)) {
+            config.wrong += 1;
+            if config.wrong >= WRONG_TRIES {
+                config.wrong = 0;
+                config.blocked_until = now() + BLOCKED_FOR;
+                config.pairing = None;
+            }
+            return Welcome::Wrong;
+        }
+        config.wrong = 0;
+        if by_code {
+            config.pairing = None; // a code works once
+        }
         let name: String = name.chars().filter(|letter| !letter.is_control()).take(40).collect();
         let name = if name.trim().is_empty() { "Device".into() } else { name.trim().to_string() };
         config.devices.push(Device { name, hash: hash(&token), added: now(), seen: now() });
-        Some(token)
+        Welcome::Come(token)
     })
 }
 
@@ -263,13 +301,14 @@ fn answer(mut stream: TcpStream, others: &Mutex<Vec<tailscale::Device>>) -> Resu
             let wish: Value = serde_json::from_slice(&request.body).unwrap_or_default();
             let text = |key: &str| wish[key].as_str().unwrap_or_default().to_string();
             match connect(&text("code"), &text("name"))? {
-                Some(token) => {
+                Welcome::Come(token) => {
                     let cookie = format!(
                         "Set-Cookie: crew={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={REMEMBER}\r\n"
                     );
                     reply(&mut stream, "200 OK", "application/json", &cookie, b"{}")
                 }
-                None => reply(&mut stream, "403 Forbidden", "application/json", "", b"{}"),
+                Welcome::Wrong => reply(&mut stream, "403 Forbidden", "application/json", "", b"{}"),
+                Welcome::Later => reply(&mut stream, "429 Too Many Requests", "application/json", "", b"{}"),
             }
         }
         ("GET", "/state", Some(_)) => {
