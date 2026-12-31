@@ -19,18 +19,19 @@ use eframe::egui::{
 };
 
 use crate::board::{Board, Problem, Result, State, Task, age, now, quiet, read};
+use crate::phone::Phone;
 use crate::{awake, local, work};
 
 const REFRESH: Duration = Duration::from_secs(15);
 
 const BACK: Color32 = Color32::from_rgb(20, 23, 26);
 const CARD: Color32 = Color32::from_rgb(31, 35, 39);
-const LINE: Color32 = Color32::from_rgb(52, 58, 64);
+pub const LINE: Color32 = Color32::from_rgb(52, 58, 64);
 const TEXT: Color32 = Color32::from_rgb(226, 229, 232);
-const DIM: Color32 = Color32::from_rgb(145, 153, 161);
-const GREEN: Color32 = Color32::from_rgb(98, 190, 120);
+pub const DIM: Color32 = Color32::from_rgb(145, 153, 161);
+pub const GREEN: Color32 = Color32::from_rgb(98, 190, 120);
 const AMBER: Color32 = Color32::from_rgb(224, 168, 74);
-const RED: Color32 = Color32::from_rgb(226, 104, 92);
+pub const RED: Color32 = Color32::from_rgb(226, 104, 92);
 
 /// What the window can ask the GitHub thread to do.
 enum Order {
@@ -78,6 +79,7 @@ pub fn open(here: bool) -> Result<()> {
             message: String::new(),
             awake: true,
             problem: String::new(),
+            phone: Phone::new(&creation.egui_ctx),
         }))
     }))
     .map_err(|error| Problem::Other(format!("can't open the window: {error}")))
@@ -160,6 +162,7 @@ struct Dashboard {
     awake: bool,
     /// Why the black screen didn't start.
     problem: String,
+    phone: Phone,
 }
 
 #[derive(Default)]
@@ -226,6 +229,7 @@ impl Dashboard {
                     let result = awake::black_screen(false);
                     self.problem = result.err().map(|problem| problem.to_string()).unwrap_or_default();
                 }
+                self.phone.button(ui);
                 if !self.game.is_empty() {
                     let sync = ui.button("Get latest").on_hover_text("Bring this PC's main folder up to date");
                     if sync.clicked() {
@@ -243,6 +247,7 @@ impl Dashboard {
         if !self.problem.is_empty() {
             ui.label(RichText::new(&self.problem).color(RED));
         }
+        self.phone.panel(ui);
         if self.form.open {
             self.form(ui);
         }
@@ -365,7 +370,7 @@ fn heading(ui: &mut Ui, text: &str, count: usize) {
 }
 
 /// A box with a colored line around it.
-fn card(ui: &mut Ui, color: Color32, content: impl FnOnce(&mut Ui)) {
+pub fn card(ui: &mut Ui, color: Color32, content: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, color))
