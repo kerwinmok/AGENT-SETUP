@@ -418,3 +418,17 @@ fn sync_only_touches_a_clean_main_folder() {
     second.ok(&["sync"]);
     assert_eq!(fs::read_to_string(second.game.join("src/a.luau")).unwrap().trim(), "new");
 }
+
+#[test]
+fn remembers_which_chat_waits_for_you() {
+    let (_world, first) = World::new();
+    let waiting = || {
+        let text = fs::read_to_string(first.home.join("config.json")).unwrap();
+        let config: serde_json::Value = serde_json::from_str(&text).unwrap();
+        config["waiting"].as_object().map_or(0, |chats| chats.len())
+    };
+    first.hook("Notification", serde_json::json!({}));
+    assert_eq!(waiting(), 1);
+    first.hook("PostToolUse", serde_json::json!({}));
+    assert_eq!(waiting(), 0);
+}

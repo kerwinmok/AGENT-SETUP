@@ -23,6 +23,39 @@ pub struct Config {
     pub read: Vec<(String, u64)>,
     /// Game -> when a hook last fetched its board.
     pub looked: BTreeMap<String, u64>,
+    /// Whether your other devices may see and use this PC.
+    pub remote: bool,
+    /// The devices that may do so.
+    pub devices: Vec<Device>,
+    /// A code from the dashboard that wasn't used yet.
+    pub pairing: Option<Pairing>,
+    /// Chat -> what it needs from you.
+    pub waiting: BTreeMap<String, Waiting>,
+}
+
+/// A phone or PC that may see and use this one.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Device {
+    pub name: String,
+    pub hash: String,
+    pub added: u64,
+    pub seen: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Pairing {
+    pub hash: String,
+    pub until: u64,
+    pub wrong: u32,
+}
+
+/// A chat that can't go on without you.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Waiting {
+    /// Name of the folder it works in.
+    pub place: String,
+    pub text: String,
+    pub at: u64,
 }
 
 /// A folder where one task is being worked on.
@@ -123,6 +156,11 @@ impl Config {
     /// The game that a path belongs to.
     pub fn repo_at(&self, path: &Path) -> Option<&String> {
         self.repos.iter().find(|repo| inside(path, repo))
+    }
+
+    /// Chats that need you. After half a day it is more likely that the chat was closed.
+    pub fn waiting_now(&self) -> impl Iterator<Item = &Waiting> {
+        self.waiting.values().filter(|item| now().saturating_sub(item.at) < 12 * 3600)
     }
 
     /// Messages this chat hasn't seen. A new chat gets the last 12 hours.
