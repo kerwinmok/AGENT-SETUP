@@ -282,6 +282,122 @@ $("helper").onclick = () => {
   $("helper").setAttribute("aria-pressed", !$("help").hidden);
 };
 
+// --- fingers and mouse ------------------------------------------------------------------
+
+function spot(event) {
+  const box = stage.getBoundingClientRect();
+  return { x: event.clientX - box.left, y: event.clientY - box.top };
+}
+
+function moveTo({ x, y }) {
+  const { width, height } = base();
+  const part = [(x - view.x) / (width * view.zoom), (y - view.y) / (height * view.zoom)].map(at => limit(at, 0, 1));
+  pointer = part;
+  placeMouse();
+  say({ do: "move", x: part[0], y: part[1] });
+}
+const press = (button, down) => say({ do: "press", button, down });
+const click = (at, button) => { moveTo(at); press(button, true); press(button, false); };
+
+const fingers = new Map();
+let gesture = null;       // what the fingers are doing: "tap", "scroll", "hold", "drag" or "zoom"
+let from = null, timer = 0, pinch = null, rest = [0, 0];
+
+function pinchNow() {
+  const [a, b] = [...fingers.values()];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, gap: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
+}
+
+stage.addEventListener("pointerdown", event => {
+  event.preventDefault();
+  stage.focus({ preventScroll: true });
+  stage.setPointerCapture(event.pointerId);
+  const at = spot(event);
+  if (event.pointerType === "mouse") {
+    moveTo(at);
+    return press(Math.min(event.button, 2), true);
+  }
+  fingers.set(event.pointerId, at);
+  clearTimeout(timer);
+  if (fingers.size === 1) {
+    gesture = "tap";
+    from = at;
+    rest = [0, 0];
+    timer = setTimeout(() => {
+      gesture = "hold";
+      navigator.vibrate?.(15);
+    }, 450);
+  } else if (fingers.size === 2) {
+    if (gesture === "drag") press(0, false);
+    gesture = "zoom";
+    pinch = pinchNow();
+  }
+});
+
+let latest = null;
+stage.addEventListener("pointermove", event => {
+  const at = spot(event);
+  if (event.pointerType === "mouse") {
+    // a mouse reports far more often than a screen can show, so keep the last one of each frame
+    if (!latest) requestAnimationFrame(() => { moveTo(latest); latest = null; });
+    latest = at;
+    return;
+  }
+  const before = fingers.get(event.pointerId);
+  if (!before) return;
+  fingers.set(event.pointerId, at);
+  if (gesture === "zoom" && fingers.size === 2) {
+    const next = pinchNow();
+    view.x += next.x - pinch.x;
+    view.y += next.y - pinch.y;
+    zoomAt(next.x, next.y, view.zoom * next.gap / pinch.gap);
+    pinch = next;
+    return;
+  }
+  const far = Math.hypot(at.x - from.x, at.y - from.y) > 10;
+  if (gesture === "tap" && far) {
+    clearTimeout(timer);
+    gesture = "scroll";
+    moveTo(from); // Windows scrolls whatever is under the mouse
+  } else if (gesture === "hold" && far) {
+    gesture = "drag";
+    moveTo(from);
+    press(0, true);
+  }
+  if (gesture === "scroll") {
+    rest[0] += (at.y - before.y) * 3;
+    rest[1] -= (at.x - before.x) * 3;
+    const [up, right] = rest.map(Math.trunc);
+    rest = [rest[0] - up, rest[1] - right];
+    if (up || right) say({ do: "scroll", up, right });
+  } else if (gesture === "drag") {
+    moveTo(at);
+  }
+});
+
+function lift(event) {
+  if (event.pointerType === "mouse") {
+    if (event.type === "pointerup") { moveTo(spot(event)); press(Math.min(event.button, 2), false); }
+    return;
+  }
+  if (!fingers.delete(event.pointerId)) return;
+  clearTimeout(timer);
+  const ended = event.type === "pointerup";
+  if (gesture === "tap" && ended) click(from, 0);
+  if (gesture === "hold" && ended) click(from, 2);
+  if (gesture === "drag") press(0, false);
+  if (!fingers.size || gesture !== "zoom") gesture = null;
+}
+stage.addEventListener("pointerup", lift);
+stage.addEventListener("pointercancel", lift);
+stage.addEventListener("contextmenu", event => event.preventDefault());
+stage.addEventListener("wheel", event => {
+  event.preventDefault();
+  const step = event.deltaMode === 1 ? 40 : 1; // some browsers count in lines
+  if (event.ctrlKey) { const { x, y } = spot(event); return zoomAt(x, y, view.zoom * Math.exp(-event.deltaY * step / 300)); }
+  say({ do: "scroll", up: Math.round(-event.deltaY * step * 1.2), right: Math.round(event.deltaX * step * 1.2) });
+}, { passive: false });
+
 </script>
 </body>
 </html>
