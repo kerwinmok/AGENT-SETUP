@@ -305,3 +305,224 @@ fn reply(stream: &mut TcpStream, status: &str, kind: &str, more: &str, body: &[u
     Ok(())
 }
 
+// --- the live picture -------------------------------------------------------------------
+
+/// What the page can ask for.
+#[derive(Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+enum Wish {
+    /// The last picture arrived, send the next one.
+    Got,
+    /// Which screen to show, and how many pixels wide the page can use.
+    View { screen: usize, width: i32 },
+    Move { x: f64, y: f64 },
+    Press { button: u8, down: bool },
+    Scroll { up: i32, right: i32 },
+    Type { text: String },
+    Key {
+        name: String,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        alt: bool,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        win: bool,
+    },
+    /// Bring the Claude app to the front, for when it was closed or signed you out.
+    Claude,
+}
+
+/// What the two threads of one connection share.
+struct Viewer {
+    screen: AtomicUsize,
+    width: AtomicUsize,
+    ready: AtomicBool,
+    gone: AtomicBool,
+    /// When the person last did something, in milliseconds since the start.
+    touched: AtomicU64,
+    start: Instant,
+}
+
+/// One thread carries out what the person does, the other one sends pictures.
+fn live(stream: TcpStream, device: &str) -> Result<()> {
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(None)?;
+    let viewer = Arc::new(Viewer {
+        screen: AtomicUsize::new(0),
+        width: AtomicUsize::new(1280),
+        ready: AtomicBool::new(true),
+        gone: AtomicBool::new(false),
+        touched: AtomicU64::new(0),
+        start: Instant::now(),
+    });
+    let (incoming, shared) = (stream.try_clone()?, viewer.clone());
+    let hands = thread::spawn(move || {
+        obey(incoming, &shared);
+        shared.gone.store(true, Ordering::Relaxed);
+    });
+    let result = show(&stream, &viewer, device);
+    let _ = stream.shutdown(Shutdown::Both); // wakes up the other thread too
+    let _ = hands.join();
+    result
+}
+
+fn obey(stream: TcpStream, viewer: &Viewer) {
+    let limits = WebSocketConfig::default().max_message_size(Some(64 * 1024)).max_frame_size(Some(64 * 1024));
+    let mut socket = WebSocket::from_raw_socket(stream, Role::Server, Some(limits));
+    let mut held: Vec<Button> = Vec::new();
+    while let Ok(message) = socket.read() {
+        let Message::Text(text) = message else { continue };
+        let Ok(wish) = serde_json::from_str::<Wish>(&text) else { continue };
+        if !matches!(wish, Wish::Got | Wish::View { .. }) {
+            if viewer.gone.load(Ordering::Relaxed) {
+                break; // the device was just removed
+            }
+            viewer.touched.store(viewer.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            awake::let_through();
+        }
+        match wish {
+            Wish::Got => viewer.ready.store(true, Ordering::Relaxed),
+            Wish::View { screen, width } => {
+                viewer.screen.store(screen, Ordering::Relaxed);
+                viewer.width.store(width.clamp(320, 7680) as usize, Ordering::Relaxed);
+            }
+            Wish::Move { x, y } => {
+                if let Some((_, screen)) = chosen(&screen::screens(), viewer) {
+                    screen::point_at(screen, x, y);
+                }
+            }
+            Wish::Press { button, down } => {
+                let button = [Button::Left, Button::Middle, Button::Right][usize::from(button.min(2))];
+                held.retain(|other| *other != button);
+                if down {
+                    held.push(button);
+                }
+                screen::press(button, down);
+            }
+            Wish::Scroll { up, right } => screen::scroll(up.clamp(-2400, 2400), right.clamp(-2400, 2400)),
+            Wish::Type { text } => screen::write(&text),
+            Wish::Key { name, ctrl, alt, shift, win } => {
+                screen::press_key(&name, ctrl, alt, shift, win);
+            }
+            Wish::Claude => {
+                let _ = Command::new("explorer").arg("claude://").spawn();
+            }
+        }
+    }
+    for button in held {
+        screen::press(button, false); // don't leave the PC with a stuck mouse button
+    }
+}
+
+/// The screen that the person looks at, or the main one if that was unplugged.
+fn chosen(screens: &[Screen], viewer: &Viewer) -> Option<(usize, Screen)> {
+    let wanted = viewer.screen.load(Ordering::Relaxed);
+    screens.get(wanted).map(|screen| (wanted, *screen)).or_else(|| screens.first().map(|screen| (0, *screen)))
+}
+
+fn show(stream: &TcpStream, viewer: &Viewer, device: &str) -> Result<()> {
+    let mut socket = WebSocket::from_raw_socket(stream, Role::Server, None);
+    let mut send = |message: Message| {
+        socket.send(message).map_err(|error| Problem::Other(format!("the viewer left: {error}")))
+    };
+    let mut camera: Option<Camera> = None;
+    let (mut last, mut told, mut told_mouse) = (Vec::new(), Value::Null, Value::Null);
+    let mut changed_at = Instant::now();
+    let (mut checked, mut noted) = (Instant::now(), None::<Instant>);
+    while !viewer.gone.load(Ordering::Relaxed) {
+        if checked.elapsed() > Duration::from_secs(2) {
+            if !still_allowed(device) {
+                break;
+            }
+            checked = Instant::now();
+        }
+        if noted.is_none_or(|time| time.elapsed() > Duration::from_secs(60)) {
+            local::edit(|config| {
+                for known in config.devices.iter_mut().filter(|known| known.hash == device) {
+                    known.seen = now();
+                }
+            })?;
+            noted = Some(Instant::now());
+        }
+        let screens = screen::screens();
+        let picked = chosen(&screens, viewer);
+        let locked = screen::is_locked() || picked.is_none();
+        let sizes: Vec<_> = screens.iter().map(|screen| [screen.width, screen.height]).collect();
+        let news = json!({"locked": locked, "screens": sizes, "screen": picked.map_or(0, |(number, _)| number)});
+        if news != told {
+            send(Message::text(news.to_string()))?;
+            told = news;
+            last.clear();
+        }
+        if let Some((_, screen)) = picked.filter(|_| !locked) {
+            let (x, y) = screen::mouse();
+            let part = |at: i32, start: i32, length: i32| f64::from(at - start) / f64::from(length.max(1));
+            let mouse = json!({"mouse": [part(x, screen.x, screen.width), part(y, screen.y, screen.height)]});
+            if mouse != told_mouse {
+                send(Message::text(mouse.to_string()))?;
+                told_mouse = mouse;
+            }
+            if viewer.ready.load(Ordering::Relaxed) {
+                let width = screen.width.min(viewer.width.load(Ordering::Relaxed) as i32);
+                let size = (width, (screen.height * width / screen.width.max(1)).max(1));
+                if camera.as_ref().is_none_or(|camera| camera.size() != size) {
+                    camera = Camera::new(size.0, size.1);
+                    last.clear();
+                }
+                let pixels = camera.as_mut().and_then(|camera| camera.shoot(screen)).unwrap_or_default();
+                if !pixels.is_empty() && pixels != last {
+                    viewer.ready.store(false, Ordering::Relaxed);
+                    send(Message::binary(shrink(pixels, size)?))?;
+                    last.clear();
+                    last.extend_from_slice(pixels);
+                    changed_at = Instant::now();
+                }
+            }
+        }
+        // look often while something happens, and rarely while nothing does
+        let since_touch =
+            (viewer.start.elapsed().as_millis() as u64).saturating_sub(viewer.touched.load(Ordering::Relaxed));
+        let busy = since_touch < 2000 || changed_at.elapsed() < Duration::from_secs(1);
+        sleep(Duration::from_millis(if busy { 30 } else { 150 }));
+    }
+    Ok(())
+}
+
+/// Turn a picture into a JPEG.
+fn shrink(pixels: &[u8], (width, height): (i32, i32)) -> Result<Vec<u8>> {
+    let colors: Vec<u8> = pixels.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect();
+    let mut file = Vec::new();
+    JpegEncoder::new_with_quality(&mut file, 72)
+        .encode(&colors, width as u32, height as u32, image::ExtendedColorType::Rgb8)
+        .map_err(|error| Problem::Other(format!("can't pack the picture: {error}")))?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_long_and_never_the_same() {
+        let (one, two) = (secret(52).unwrap(), secret(52).unwrap());
+        assert_eq!(one.len(), 52);
+        assert_ne!(one, two);
+        assert!(one.chars().all(|letter| !"01IO".contains(letter)));
+        assert_eq!(hash("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn only_our_own_page_may_act() {
+        let request = |origin: &str, host: &str| Request {
+            method: "POST".into(),
+            path: "/connect".into(),
+            headers: vec![("origin".into(), origin.into()), ("host".into(), host.into())],
+            body: Vec::new(),
+        };
+        assert!(request("http://yoga.tail1.ts.net", "yoga.tail1.ts.net").is_from_our_page());
+        assert!(!request("http://evil.example", "yoga.tail1.ts.net").is_from_our_page());
+        assert!(!request("", "").is_from_our_page());
+    }
+}
