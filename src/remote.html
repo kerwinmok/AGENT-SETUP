@@ -177,6 +177,111 @@ setInterval(async () => {
   } catch { /* the picture already says that the connection is gone */ }
 }, 5000);
 
+// --- the picture ------------------------------------------------------------------------
+
+function open() {
+  if (socket && socket.readyState < 2) return;
+  clearTimeout(retry);
+  const mine = socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/live`);
+  mine.binaryType = "blob";
+  mine.onopen = () => { askView(); $("light").className = "on"; $("light").title = "Connected"; };
+  mine.onmessage = async ({ data }) => {
+    if (typeof data === "string") return news(JSON.parse(data));
+    const picture = await createImageBitmap(data);
+    if (canvas.width !== picture.width || canvas.height !== picture.height) {
+      canvas.width = picture.width;
+      canvas.height = picture.height;
+      place();
+    }
+    paper.drawImage(picture, 0, 0);
+    picture.close();
+    if (!locked) notice.hidden = true;
+    say({ do: "got" });
+  };
+  mine.onclose = () => {
+    if (mine !== socket) return;
+    $("light").className = "";
+    $("light").title = "Not connected";
+    show("Connection lost. Trying again...");
+    if (!document.hidden) retry = setTimeout(start, 1500);
+  };
+}
+
+// phones cut the connection when you switch to another app
+document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("desk").hidden) start(); });
+
+function show(text) {
+  notice.textContent = text;
+  notice.hidden = false;
+}
+
+function news(message) {
+  if (message.mouse) {
+    pointer = message.mouse;
+    return placeMouse();
+  }
+  ({ locked, screens, screen: screen_ } = message);
+  if (locked) show("Windows is showing its lock screen or an admin prompt. Only someone at the PC can answer that.");
+  $("screens").hidden = screens.length < 2;
+  $("screens").replaceChildren(...screens.map((_, number) => new Option(`Screen ${number + 1}`, number, false, number === screen_)));
+  place();
+}
+$("screens").addEventListener("change", event => {
+  screen_ = Number(event.target.value);
+  view = { zoom: 1, x: 0, y: 0 };
+  askView();
+});
+
+/** How big the whole screen is on this page, before zooming. */
+function base() {
+  const [width, height] = screens[screen_] ?? [16, 9];
+  const scale = Math.min(stage.clientWidth / width, stage.clientHeight / height);
+  return { width: width * scale, height: height * scale };
+}
+
+function place() {
+  const { width, height } = base();
+  const wide = width * view.zoom, high = height * view.zoom;
+  // keep the picture on the page, and in the middle when there is room left
+  const keep = (at, size, room) => size <= room ? (room - size) / 2 : limit(at, room - size, 0);
+  view.x = keep(view.x, wide, stage.clientWidth);
+  view.y = keep(view.y, high, stage.clientHeight);
+  canvas.style.transform = `translate(${view.x}px, ${view.y}px)`;
+  canvas.style.width = `${wide}px`;
+  canvas.style.height = `${high}px`;
+  placeMouse();
+}
+
+function placeMouse() {
+  const inside = pointer && pointer.every(part => part >= 0 && part <= 1);
+  mouse.hidden = !inside;
+  if (!inside) return;
+  const { width, height } = base();
+  mouse.style.transform = `translate(${view.x + pointer[0] * width * view.zoom}px, ${view.y + pointer[1] * height * view.zoom}px)`;
+}
+
+let asked = 0;
+/** Tell the PC how sharp the picture must be. Zooming in asks for more. */
+function askView() {
+  clearTimeout(asked);
+  asked = setTimeout(() => say({ do: "view", screen: screen_, width: Math.round(base().width * view.zoom * devicePixelRatio) }), 150);
+}
+new ResizeObserver(() => { place(); askView(); }).observe(stage);
+
+function zoomAt(x, y, zoom) {
+  zoom = limit(zoom, 1, 8);
+  view.x = x - (x - view.x) * zoom / view.zoom;
+  view.y = y - (y - view.y) * zoom / view.zoom;
+  view.zoom = zoom;
+  place();
+  askView();
+}
+$("fit").onclick = () => { view = { zoom: 1, x: 0, y: 0 }; place(); askView(); };
+$("helper").onclick = () => {
+  $("help").hidden = !$("help").hidden;
+  $("helper").setAttribute("aria-pressed", !$("help").hidden);
+};
+
 </script>
 </body>
 </html>
