@@ -101,6 +101,9 @@ enum Cmd {
     },
     /// Open the dashboard
     App {
+        /// Show the remote control settings right away
+        #[arg(long)]
+        remote: bool,
         /// Used by the program itself
         #[arg(long, hide = true)]
         here: bool,
@@ -228,7 +231,7 @@ fn run(command: Cmd) -> Result<()> {
             println!("Saved {} ({width}x{height})", out.display());
         }
         Cmd::Ask { question, model } => println!("{}", gemini::ask(&question, &model)?),
-        Cmd::App { here } => app::open(here)?,
+        Cmd::App { here, remote } => app::open(here, remote)?,
         Cmd::Dark { here } => awake::black_screen(here)?,
         Cmd::Remote { here: true, port } => remote::serve(port)?,
         Cmd::Remote { .. } => remote::start()?,

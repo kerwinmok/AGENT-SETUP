@@ -53,9 +53,12 @@ struct Found {
 
 /// Open the window. Without `here`, start a second process for it, so that the console
 /// window it was started from can close.
-pub fn open(here: bool) -> Result<()> {
+///
+/// With `remote`, the remote control panel is open from the start.
+pub fn open(here: bool, remote: bool) -> Result<()> {
     if !here {
-        quiet(Command::new(env::current_exe()?).args(["app", "--here"])).spawn()?;
+        let more: &[&str] = if remote { &["--remote"] } else { &[] };
+        quiet(Command::new(env::current_exe()?).args(["app", "--here"]).args(more)).spawn()?;
         return Ok(());
     }
     let pc = local::load()?.pc;
@@ -63,7 +66,7 @@ pub fn open(here: bool) -> Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([1080.0, 720.0]).with_min_inner_size([720.0, 420.0]),
         ..Default::default()
     };
-    eframe::run_native("Crew", options, Box::new(|creation| {
+    eframe::run_native("Crew", options, Box::new(move |creation| {
         style(&creation.egui_ctx);
         awake::keep(true, false);
         let found = Arc::new(Mutex::new(Found::default()));
@@ -79,7 +82,7 @@ pub fn open(here: bool) -> Result<()> {
             message: String::new(),
             awake: true,
             problem: String::new(),
-            phone: Phone::new(&creation.egui_ctx),
+            phone: Phone::new(&creation.egui_ctx, remote),
         }))
     }))
     .map_err(|error| Problem::Other(format!("can't open the window: {error}")))

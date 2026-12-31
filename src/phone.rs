@@ -1,14 +1,14 @@
 //! The part of the dashboard that connects your phone and other PCs to this one.
 //!
-//! Connecting a device only works from here, on purpose. There is no command for it, so
-//! the code never ends up in an agent's chat.
+//! The password and the codes are only made here, on purpose. There is no command for it,
+//! so they never end up in an agent's chat.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use eframe::egui::{self, Color32, Rect, RichText, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Sense, TextEdit, Ui, pos2, vec2};
 use qrcode::{Color, QrCode};
 
 use crate::app::{DIM, GREEN, LINE, RED, card};
@@ -20,8 +20,10 @@ use crate::tailscale::{self, Tailscale};
 const DOWNLOAD: &str = "https://tailscale.com/download";
 
 enum Order {
+    SignIn,
     Switch(bool),
     NewCode,
+    Password(String),
     /// Remove the device with this fingerprint.
     Forget(String),
 }
@@ -33,6 +35,7 @@ struct Found {
     on: bool,
     running: bool,
     devices: Vec<Device>,
+    has_password: bool,
     /// The code, until when it works, and the dark squares of its picture, row by row.
     code: Option<(String, u64, QrPicture)>,
     busy: bool,
@@ -47,18 +50,19 @@ struct QrPicture {
 
 pub struct Phone {
     open: bool,
+    password: String,
     found: Arc<Mutex<Found>>,
     orders: Sender<Order>,
 }
 
 impl Phone {
     /// Tailscale can be slow to answer, so a thread of its own talks to it.
-    pub fn new(window: &egui::Context) -> Phone {
+    pub fn new(window: &egui::Context, open: bool) -> Phone {
         let found = Arc::new(Mutex::new(Found::default()));
         let (orders, inbox) = channel();
         let (shared, window) = (found.clone(), window.clone());
         thread::spawn(move || look_after(&inbox, &shared, &window));
-        Phone { open: false, found, orders }
+        Phone { open, password: String::new(), found, orders }
     }
 
     pub fn button(&mut self, ui: &mut Ui) {
@@ -77,6 +81,11 @@ impl Phone {
         card(ui, if found.on { GREEN } else { LINE }, |ui| {
             if !found.problem.is_empty() {
                 ui.label(RichText::new(&found.problem).color(RED));
+                // Tailscale sometimes wants you to allow something on its website first
+                let link = found.problem.split_whitespace().find(|word| word.starts_with("https://login.tailscale.com/"));
+                if let Some(link) = link.filter(|_| ui.button("Open Tailscale's website").clicked()) {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(link));
+                }
             }
             match &found.tailscale {
                 _ if !found.looked => {
@@ -90,14 +99,17 @@ impl Phone {
                     }
                 }
                 Tailscale::Off => {
-                    ui.label("Tailscale is installed but not connected. Open it next to the clock and sign in.");
+                    ui.label("Tailscale isn't connected yet. Sign in with the same account as on your other devices.");
+                    if ui.add_enabled(!found.busy, egui::Button::new("Sign in")).clicked() {
+                        self.send(Order::SignIn);
+                    }
                 }
                 Tailscale::On { address, .. } => self.connected(ui, &found, address),
             }
         });
     }
 
-    fn connected(&self, ui: &mut Ui, found: &Found, address: &str) {
+    fn connected(&mut self, ui: &mut Ui, found: &Found, address: &str) {
         let mut on = found.on;
         let switch = egui::Checkbox::new(&mut on, "Let my devices see and use this PC");
         if ui.add_enabled(!found.busy, switch).changed() {
@@ -110,18 +122,32 @@ impl Phone {
         if !found.running {
             ui.label(RichText::new("Starting...").color(DIM));
         }
+        ui.horizontal(|ui| {
+            ui.label("On any of your devices, open");
+            ui.add(egui::Label::new(RichText::new(format!("http://{address}")).strong()).selectable(true));
+            ui.label(if found.has_password { "and type your password." } else { "and type the password you choose here:" });
+        });
+        ui.horizontal(|ui| {
+            let hint = if found.has_password { "New password" } else { "Password, the same on all your PCs" };
+            ui.add(TextEdit::singleline(&mut self.password).password(true).hint_text(hint).desired_width(280.0));
+            let long_enough = self.password.chars().count() >= remote::SHORTEST_PASSWORD;
+            let save = ui.add_enabled(long_enough && !found.busy, egui::Button::new("Save"));
+            if save.on_disabled_hover_text("Use at least 10 characters").clicked() {
+                let password = std::mem::take(&mut self.password); // empties the box too
+                self.send(Order::Password(password));
+            }
+            ui.label(RichText::new(if found.has_password { "Password is set" } else { "At least 10 characters" }).color(DIM));
+        });
         ui.horizontal_top(|ui| {
             if let Some((code, until, picture)) = found.code.as_ref().filter(|(_, until, _)| *until > now()) {
                 draw(ui, picture);
                 ui.vertical(|ui| {
-                    ui.label("Scan this with your phone's camera. Or open this address on any of your devices:");
-                    ui.add(egui::Label::new(RichText::new(format!("http://{address}")).strong()).selectable(true));
-                    ui.label("and type this code:");
+                    ui.label("Scan this with your phone's camera, or type this code instead of the password:");
                     ui.label(RichText::new(format!("{} {}", &code[..4], &code[4..])).size(26.0).monospace());
                     let left = until.saturating_sub(now()).div_ceil(60);
                     ui.label(RichText::new(format!("Works once, for {left} more min")).color(DIM));
                 });
-            } else if ui.button("Connect a device").clicked() {
+            } else if ui.button("Show a code for my phone").clicked() {
                 self.send(Order::NewCode);
             }
         });
@@ -159,6 +185,7 @@ fn look_after(inbox: &Receiver<Order>, shared: &Mutex<Found>, window: &egui::Con
             found.running = running;
             found.on = config.remote;
             found.devices = config.devices;
+            found.has_password = config.password.is_some();
             if config.pairing.is_none() {
                 found.code = None; // it was used
             }
@@ -180,6 +207,8 @@ fn look_after(inbox: &Receiver<Order>, shared: &Mutex<Found>, window: &egui::Con
 
 fn carry_out(order: Order, tailscale: &Tailscale) -> Result<Option<(String, u64, QrPicture)>> {
     match order {
+        Order::SignIn => tailscale::sign_in()?,
+        Order::Password(password) => remote::set_password(&password)?,
         Order::Switch(true) => remote::turn_on()?,
         Order::Switch(false) => remote::turn_off()?,
         Order::Forget(hash) => local::edit(|config| config.devices.retain(|device| device.hash != hash))?,
