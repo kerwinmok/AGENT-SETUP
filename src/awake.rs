@@ -13,18 +13,29 @@ use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, VK_ESCAPE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, GetSystemMetrics, HWND_TOPMOST, MSG,
-    PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_SHOWWINDOW, SetCursor, SetForegroundWindow, SetWindowPos, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GWL_EXSTYLE, GetMessageW, GetSystemMetrics,
+    HWND_TOPMOST, KillTimer, LWA_ALPHA, MSG, PostQuitMessage, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG, SWP_SHOWWINDOW, SendMessageTimeoutW, SetCursor,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::{PCWSTR, w};
 
 use crate::board::{Result, fail, quiet};
 
 const NAME: PCWSTR = w!("crew-black-screen");
+/// "Layered" is what allows clicks to fall through the window for a moment.
+const LOOK: WINDOW_EX_STYLE = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+/// Our own message: someone far away is about to click or type.
+const LET_THROUGH: u32 = WM_APP + 1;
+/// Milliseconds until the black screen is solid again.
+const MOMENT: u32 = 500;
 
 /// Stop Windows from going to sleep by itself, or allow it again. This lasts until the
 /// thread that asked for it ends, so nothing stays changed after crew is closed.
@@ -61,12 +72,14 @@ pub fn black_screen(here: bool) -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&kind);
-        let look = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let window =
-            CreateWindowExW(look, NAME, NAME, WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null());
+            CreateWindowExW(LOOK, NAME, NAME, WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null());
         if window.is_null() {
             return fail("can't open the black screen");
         }
+        SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA); // fully solid
+        // black for the people in the room, but your phone sees what is behind it
+        SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
         cover_everything(window);
         SetForegroundWindow(window);
         // a hotkey also works when another program has the keyboard
@@ -78,6 +91,18 @@ pub fn black_screen(here: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Call this before clicking or typing for someone far away. Otherwise that would only
+/// close the black screen, and never reach the program behind it.
+pub fn let_through() {
+    unsafe {
+        let window = FindWindowW(NAME, null());
+        if !window.is_null() {
+            // waits until the black screen has done it
+            SendMessageTimeoutW(window, LET_THROUGH, 0, 0, SMTO_ABORTIFHUNG, 200, null_mut());
+        }
+    }
 }
 
 /// The "virtual screen" is the box around all monitors together.
@@ -95,6 +120,19 @@ unsafe extern "system" fn on_event(window: HWND, event: u32, wparam: WPARAM, lpa
         match event {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_HOTKEY => PostQuitMessage(0),
             WM_DISPLAYCHANGE => cover_everything(window), // a monitor was plugged in or out
+            LET_THROUGH => {
+                SetWindowLongPtrW(window, GWL_EXSTYLE, (LOOK | WS_EX_TRANSPARENT) as isize);
+                UnregisterHotKey(window, 1); // so that Esc from the phone gets through too
+                SetTimer(window, 1, MOMENT, None);
+            }
+            WM_TIMER => {
+                let held = [VK_LBUTTON, VK_RBUTTON].iter().any(|key| GetAsyncKeyState((*key).into()) < 0);
+                if !held {
+                    KillTimer(window, 1);
+                    SetWindowLongPtrW(window, GWL_EXSTYLE, LOOK as isize);
+                    RegisterHotKey(window, 1, MOD_NOREPEAT, VK_ESCAPE.into());
+                }
+            }
             WM_SETCURSOR => {
                 SetCursor(null_mut()); // hide the mouse
                 return 1;
