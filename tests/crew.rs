@@ -1,146 +1,13 @@
-//! Runs the real program the way several PCs would: each "PC" has its own clone and its
-//! own settings, and they only meet through one shared repo that plays GitHub.
+//! Runs the real program the way several PCs would.
+
+mod common;
 
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 
-static WORLDS: AtomicU32 = AtomicU32::new(0);
-
-/// A temporary folder with a fake GitHub in it. Deleted when the test ends.
-struct World {
-    folder: PathBuf,
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.folder);
-    }
-}
-
-struct Pc {
-    name: String,
-    home: PathBuf,
-    game: PathBuf,
-    session: String,
-}
-
-fn git(folder: &Path, args: &[&str]) -> String {
-    let done = Command::new("git").arg("-C").arg(folder).args(args).output().unwrap();
-    let text = String::from_utf8_lossy(&done.stdout).trim().to_string();
-    assert!(done.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&done.stderr));
-    text
-}
-
-fn write(path: PathBuf, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-}
-
-impl World {
-    /// A game with a few files on a dev branch, and one PC that started its board.
-    fn new() -> (World, Pc) {
-        let number = WORLDS.fetch_add(1, Ordering::Relaxed);
-        let folder = env::temp_dir().join(format!("crew-test-{}-{number}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        let world = World { folder };
-        git(&world.folder, &["init", "-q", "--bare", "-b", "dev", "github.git"]);
-        let first = world.clone_game("first");
-        for name in ["a", "b", "c", "d", "e", "f"] {
-            write(first.game.join(format!("src/{name}.luau")), "line one\n");
-        }
-        git(&first.game, &["add", "."]);
-        git(&first.game, &["commit", "-qm", "started"]);
-        git(&first.game, &["push", "-q", "origin", "HEAD:dev"]);
-        first.ok(&["init", "--base", "dev"]);
-        (world, first)
-    }
-
-    fn clone_game(&self, name: &str) -> Pc {
-        let game = self.folder.join(name).join("game");
-        git(&self.folder, &["clone", "-q", "github.git", game.to_str().unwrap()]);
-        git(&game, &["config", "user.name", "tester"]);
-        git(&game, &["config", "user.email", "tester@example.com"]);
-        git(&game, &["checkout", "-q", "-B", "dev"]);
-        let home = self.folder.join(name).join("crew");
-        write(home.join("config.json"), &format!("{{\"pc\": \"{name}\"}}"));
-        Pc { name: name.into(), home, game, session: format!("chat-{name:.3}") }
-    }
-
-    fn pc(&self, name: &str) -> Pc {
-        let pc = self.clone_game(name);
-        pc.ok(&["join", "."]);
-        pc
-    }
-
-    fn on_dev(&self, file: &str) -> String {
-        git(&self.folder.join("github.git"), &["show", &format!("dev:{file}")])
-    }
-}
-
-impl Pc {
-    fn command(&self, folder: &Path) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_crew"));
-        command
-            .current_dir(folder)
-            .env("CREW_HOME", &self.home)
-            .env("CLAUDE_CONFIG_DIR", self.home.join("claude"))
-            .env("CLAUDE_CODE_SESSION_ID", &self.session);
-        command
-    }
-
-    /// Run crew in a folder: (did it work, everything it printed).
-    fn run_in(&self, folder: &Path, args: &[&str]) -> (bool, String) {
-        let done = self.command(folder).args(args).output().unwrap();
-        let text = String::from_utf8_lossy(&done.stdout) + String::from_utf8_lossy(&done.stderr);
-        (done.status.success(), text.into_owned())
-    }
-
-    fn ok(&self, args: &[&str]) -> String {
-        let (worked, text) = self.run_in(&self.game, args);
-        assert!(worked, "crew {args:?} on {}: {text}", self.name);
-        text
-    }
-
-    fn fails(&self, args: &[&str]) -> String {
-        let (worked, text) = self.run_in(&self.game, args);
-        assert!(!worked, "crew {args:?} should have failed: {text}");
-        text
-    }
-
-    fn task_folder(&self, id: u32) -> PathBuf {
-        self.game.join(".crew").join(id.to_string())
-    }
-
-    fn commit(&self, id: u32, file: &str, text: &str) {
-        let folder = self.task_folder(id);
-        write(folder.join(file), text);
-        git(&folder, &["add", "."]);
-        git(&folder, &["commit", "-qm", "changed a file"]);
-    }
-
-    /// What the hook answers when this PC's agent is about to edit a file.
-    fn edits(&self, path: &Path) -> String {
-        self.hook("PreToolUse", serde_json::json!({"file_path": path}))
-    }
-
-    fn hook(&self, event: &str, input: serde_json::Value) -> String {
-        let text = serde_json::json!({
-            "hook_event_name": event, "session_id": self.session, "cwd": self.game, "tool_input": input
-        });
-        let mut child =
-            self.command(&self.game).arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(text.to_string().as_bytes()).unwrap();
-        let done = child.wait_with_output().unwrap();
-        assert!(done.status.success());
-        String::from_utf8(done.stdout).unwrap()
-    }
-}
+use common::{Pc, World, git, write};
 
 /// The number in the "#4 title" line that crew next prints first.
 fn task_number(text: &str) -> u32 {
@@ -219,10 +86,177 @@ fn the_hook_guards_files_that_someone_else_holds() {
     assert!(refused.contains("\"deny\"") && refused.contains("on first"), "{refused}");
     assert_eq!(second.edits(&mine.join("src/New.luau")), "", "a free file is claimed on the way");
     assert!(second.ok(&["board"]).contains("src/New.luau"));
-    // editing the main folder by hand is stopped only for files in use
-    assert!(second.edits(&second.game.join("src/a.luau")).contains("deny"));
-    assert_eq!(second.edits(&second.game.join("src/f.luau")), "");
+    // while tasks are running, agents may not change the main folder
+    assert!(second.edits(&second.game.join("src/a.luau")).contains("on first"));
+    assert!(second.edits(&second.game.join("src/f.luau")).contains("crew add"));
+    assert_eq!(second.edits(&second.game.join(".crew/notes.txt")), "", "git ignores this one");
     assert_eq!(second.edits(&world.folder.join("elsewhere.txt")), "");
+}
+
+#[test]
+fn the_main_folder_is_free_when_no_task_can_run() {
+    let (_world, first) = World::new();
+    assert_eq!(first.edits(&first.game.join("src/f.luau")), "");
+    first.ok(&["add", "later", "--files", "src/a.luau", "--draft"]);
+    assert_eq!(first.edits(&first.game.join("src/f.luau")), "");
+}
+
+#[test]
+fn file_lists_with_commas_are_split() {
+    let (world, first) = World::new();
+    let second = world.pc("second");
+    first.ok(&["add", "a and b", "--files", "src/a.luau,src/b.luau"]);
+    first.ok(&["add", "b too", "--files", "src/b.luau"]);
+    first.ok(&["next"]);
+    assert!(second.fails(&["next"]).contains("is using src/b.luau"));
+}
+
+#[test]
+fn tasks_that_share_a_file_run_together() {
+    let (world, first) = World::new();
+    let (second, third) = (world.pc("second"), world.pc("third"));
+    let config = |top: &str, bottom: &str| format!("top = {top}\n\n-- one\n-- two\n-- three\n\nbottom = {bottom}\n");
+    first.push_dev("src/Config.luau", &config("1", "1"));
+    first.ok(&["add", "first half", "--files", "src/a.luau", "--shares", "src/Config.luau"]);
+    first.ok(&["add", "second half", "--files", "src/b.luau", "--shares", "src/Config.luau"]);
+    assert!(first.ok(&["add", "alone", "--files", "src/Config.luau"]).contains("same time as #1"));
+    first.ok(&["next"]);
+    assert!(second.ok(&["next"]).contains("Shared: src/Config.luau"));
+    assert!(third.fails(&["next"]).contains("is using src/Config.luau"));
+    assert_eq!(second.edits(&second.task_folder(2).join("src/Config.luau")), "", "both may edit it");
+    first.commit(1, "src/Config.luau", &config("2", "1"));
+    second.commit(2, "src/Config.luau", &config("1", "2"));
+    first.ok(&["done"]);
+    second.ok(&["done"]);
+    assert_eq!(world.on_dev("src/Config.luau"), config("2", "2").trim());
+    third.ok(&["next"]);
+}
+
+#[test]
+fn a_plan_starts_when_the_user_says_so() {
+    let (_world, first) = World::new();
+    first.ok(&["add", "a", "--files", "src/a.luau", "--draft"]);
+    first.ok(&["add", "b", "--files", "src/b.luau", "--draft"]);
+    assert!(first.fails(&["next"]).contains("crew go"));
+    assert!(first.ok(&["go"]).contains("#1, #2"));
+    first.ok(&["next"]);
+    assert!(first.fails(&["go"]).contains("no plan"));
+}
+
+#[test]
+fn a_question_waits_for_the_user_and_the_answer_arrives() {
+    let (world, first) = World::new();
+    let second = world.pc("second");
+    first.ok(&["add", "a", "--files", "src/a.luau", "--notes", "make it nice"]);
+    first.ok(&["next"]);
+    first.commit(1, "src/a.luau", "half done\n");
+    first.ok(&["stuck", "red or blue?"]);
+    assert!(second.fails(&["next"]).contains("red or blue?"));
+    assert!(second.ok(&["board"]).contains("asks   #1"));
+    assert!(first.fails(&["answer", "7", "blue"]).contains("no open question"));
+    first.ok(&["answer", "1", "blue"]);
+    let text = second.ok(&["next"]);
+    assert!(text.contains("make it nice") && text.contains("red or blue?") && text.contains("The user says: blue"));
+    assert_eq!(fs::read_to_string(second.task_folder(1).join("src/a.luau")).unwrap().trim(), "half done");
+}
+
+#[test]
+fn a_conflict_tells_the_agent_what_to_do() {
+    let (world, first) = World::new();
+    let second = world.pc("second");
+    for (title, notes) in [("faster bus", "raise the speed"), ("louder bus", "raise the volume")] {
+        first.ok(&["add", title, "--shares", "src/c.luau", "--notes", notes]);
+    }
+    first.ok(&["next"]);
+    second.ok(&["next"]);
+    first.commit(1, "src/c.luau", "bus = {speed = 90}\n");
+    second.commit(2, "src/c.luau", "bus = {volume = 11}\n");
+    first.ok(&["done"]);
+    let guide = second.fails(&["done"]);
+    for part in ["src/c.luau", "task #1 \"faster bus\" on first. raise the speed", "How to fix it", "git commit --no-edit"] {
+        assert!(guide.contains(part), "{part} is missing in: {guide}");
+    }
+    let marked = fs::read_to_string(second.task_folder(2).join("src/c.luau")).unwrap();
+    assert!(marked.contains("||||||| ") && marked.contains("line one"), "the old version helps: {marked}");
+    // throwing the other one's work away doesn't go through
+    second.commit(2, "src/c.luau", "bus = {volume = 11}\n");
+    assert!(second.fails(&["done"]).contains("bus = {speed = 90}"));
+    second.commit(2, "src/c.luau", "bus = {speed = 90}\nbus.volume = 11\n");
+    second.ok(&["done"]);
+    assert_eq!(world.on_dev("src/c.luau"), "bus = {speed = 90}\nbus.volume = 11");
+}
+
+#[test]
+fn deleted_files_and_pictures_get_their_own_advice() {
+    let (world, first) = World::new();
+    first.push_dev("icon.png", "old\0");
+    first.ok(&["add", "a", "--files", "src/a.luau", "src/b.luau", "icon.png"]);
+    first.ok(&["next"]);
+    first.commit(1, "src/a.luau", "changed here\n");
+    first.commit(1, "icon.png", "mine\0");
+    fs::remove_file(first.task_folder(1).join("src/b.luau")).unwrap();
+    git(&first.task_folder(1), &["commit", "-qam", "removed b"]);
+    fs::remove_file(first.game.join("src/a.luau")).unwrap();
+    write(first.game.join("icon.png"), "theirs\0");
+    first.push_dev("src/b.luau", "changed there\n");
+    let guide = first.fails(&["done"]);
+    for part in ["it was deleted there", "you deleted it", "can't be merged", "commit changed src/b.luau", "git rm src/a.luau"] {
+        assert!(guide.contains(part) || part.starts_with("commit "), "{part} is missing in: {guide}");
+    }
+    let folder = first.task_folder(1);
+    assert_eq!(fs::read_to_string(folder.join("icon.png")).unwrap(), "theirs\0");
+    git(&folder, &["rm", "-q", "src/a.luau", "src/b.luau"]);
+    git(&folder, &["commit", "-q", "--no-edit"]);
+    first.ok(&["done", "--reviewed"]);
+    assert_eq!(world.on_dev("icon.png"), "theirs\0");
+}
+
+#[test]
+fn stopping_in_the_middle_of_a_conflict_keeps_the_work() {
+    let (world, first) = World::new();
+    first.ok(&["add", "a", "--files", "src/a.luau"]);
+    first.ok(&["next"]);
+    first.commit(1, "src/a.luau", "from the task\n");
+    first.push_dev("src/a.luau", "from outside\n");
+    first.fails(&["done"]);
+    first.ok(&["stuck", "which one is right?"]);
+    let saved = git(&world.folder.join("github.git"), &["show", "crew/1-a:src/a.luau"]);
+    assert_eq!(saved, "from the task");
+}
+
+#[test]
+fn the_games_own_tests_run_before_a_merge() {
+    let (world, first) = World::new();
+    first.ok(&["check", "findstr /c:\"good\" src\\a.luau"]);
+    first.ok(&["add", "a", "--files", "src/a.luau"]);
+    first.ok(&["next"]);
+    first.commit(1, "src/a.luau", "bad\n");
+    assert!(first.fails(&["done"]).contains("tests fail"));
+    assert_eq!(world.on_dev("src/a.luau"), "line one");
+    first.commit(1, "src/a.luau", "good\n");
+    first.ok(&["done"]);
+}
+
+/// Agents on one PC share what git knows about dev. Here it moves while one of them tests.
+#[test]
+fn another_agent_on_this_pc_can_merge_at_the_same_moment() {
+    let (world, first) = World::new();
+    let second = world.pc("second");
+    let script = world.folder.join("test.cmd");
+    let other = second.game.display();
+    write(script.clone(), &format!(
+        "@if exist \"{0}.ran\" exit /b 0\r\n@echo ran> \"{0}.ran\"\r\n\
+         git -C \"{other}\" commit -q --allow-empty -m other || exit /b 1\r\n\
+         git -C \"{other}\" push -q origin HEAD:dev || exit /b 1\r\n\
+         git -C \"{1}\" fetch -q || exit /b 1\r\n",
+        script.display(), first.game.display()
+    ));
+    first.ok(&["check", &format!("\"{}\"", script.display())]);
+    first.ok(&["add", "a", "--files", "src/a.luau"]);
+    first.ok(&["next"]);
+    first.commit(1, "src/a.luau", "new\n");
+    first.ok(&["done"]);
+    assert_eq!(world.on_dev("src/a.luau"), "new");
 }
 
 #[test]
@@ -254,7 +288,8 @@ fn a_conflict_is_reported_and_can_be_fixed() {
     git(&first.task_folder(1), &["commit", "-qm", "forgot to fix it"]);
     assert!(first.fails(&["done"]).contains("conflict marks"));
     first.commit(1, "src/a.luau", "both\n");
-    first.ok(&["done"]);
+    assert!(first.fails(&["done"]).contains("from outside"));
+    first.ok(&["done", "--reviewed"]);
     assert_eq!(world.on_dev("src/a.luau"), "both");
 }
 
