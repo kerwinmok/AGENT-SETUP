@@ -43,6 +43,10 @@
     if (-not $address) { throw 'Use a name with letters or digits.' }
 
     Install-Missing 'Git' 'Git.Git' { [bool](Get-Command git -ErrorAction SilentlyContinue) }
+    Install-Missing 'Rojo' 'Rojo.Rojo' { [bool](Get-Command rojo -ErrorAction SilentlyContinue) }
+    Install-Missing 'Claude Code' 'Anthropic.ClaudeCode' {
+        (Test-Path (Join-Path $HOME '.local\bin\claude.exe')) -or [bool](Get-Command claude -ErrorAction SilentlyContinue)
+    }
     Install-Missing 'Tailscale' 'Tailscale.Tailscale' { Test-Path $tailscale }
 
     Write-Host 'Getting Crew.'
@@ -52,6 +56,7 @@
     & $fresh setup --name $name.Trim()
     if ($LASTEXITCODE) { throw "Crew couldn't install itself." }
     Remove-Item $fresh
+    if ($env:Path -notlike '*\.crew\bin*') { $env:Path += ";$(Split-Path $crew)" } # so that crew works in this window too
 
     if ((Get-TailscaleState) -ne 'Running') {
         Write-Host ''
@@ -71,4 +76,7 @@
     Write-Host '  1. Tick "Let my devices see and use this PC".'
     Write-Host '  2. Choose a password. Use the same one on all your PCs.'
     Write-Host "Then open http://$address on any of your devices and type that password."
+    Write-Host ''
+    Write-Host 'To let agents work by themselves on this PC: connect it to a game (crew join <address of the repo>),'
+    Write-Host 'then press Autopilot in the Crew window. The first time, it asks you to sign in to Claude.'
 }
