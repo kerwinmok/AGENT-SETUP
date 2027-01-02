@@ -36,6 +36,44 @@ pub struct Config {
     pub blocked_until: u64,
     /// Chat -> what it needs from you.
     pub waiting: BTreeMap<String, Waiting>,
+    pub autopilot: Autopilot,
+}
+
+/// The agents that do tasks by themselves on this PC.
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
+pub struct Autopilot {
+    pub on: bool,
+    /// Stop without waiting for the running tasks.
+    pub now: bool,
+    pub agents: usize,
+    /// Whether the first agent may use Roblox Studio.
+    pub studio: bool,
+    /// Why it can't work, until the next start.
+    pub problem: String,
+    /// Agent number -> what it is doing.
+    pub workers: BTreeMap<usize, Worker>,
+}
+
+impl Default for Autopilot {
+    fn default() -> Self {
+        let workers = BTreeMap::new();
+        Autopilot { on: false, now: false, agents: 1, studio: true, problem: String::new(), workers }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Worker {
+    /// For the user: "#4 Shop window" or why it waits.
+    pub text: String,
+    pub since: u64,
+    /// The task folder it works in. Empty between tasks.
+    pub folder: String,
+    /// The full id of its Claude chat, to go on with it later.
+    pub chat: String,
+    /// Whether that chat exists yet.
+    pub started: bool,
 }
 
 /// A phone or PC that may see and use this one.
@@ -126,7 +164,7 @@ pub fn tidy(path: &Path) -> String {
     let mut known = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut missing = Vec::new();
     // canonicalize only works on things that exist, so walk up until something does
-    while let Err(_) = known.canonicalize() {
+    while known.canonicalize().is_err() {
         match known.file_name() {
             Some(name) => missing.push(name.to_owned()),
             None => break,
