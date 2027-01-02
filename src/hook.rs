@@ -1,6 +1,7 @@
 //! Hooks: small checks that Claude Code runs by itself around an agent's actions.
 //!
-//! - before a file edit: refuse it if another agent holds that file
+//! - before a file edit: refuse it if another agent holds that file, or if it would change the
+//!   main folder while tasks are running
 //! - after an action:    every few minutes, tell the board we're alive and bring messages
 //! - on a new prompt:    bring messages
 //! - on a new chat:      say that this game uses crew
@@ -15,7 +16,7 @@ use std::sync::atomic::Ordering;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::board::{Board, NO_LOGIN_WINDOW, Problem, Result, State, cached, change, now, overlap, read};
+use crate::board::{Board, NO_LOGIN_WINDOW, Problem, Result, State, cached, change, now, overlap, read, try_git};
 use crate::local::{self, Config, Waiting, inner_name};
 use crate::work::Job;
 
@@ -104,11 +105,26 @@ fn before_edit(event: &Event, config: &Config) -> Option<String> {
     let repo = config.repo_at(&path)?;
     let name = inner_name(&path, repo)?;
     let board = recent_board(repo, config).ok()?; // offline: don't block normal work
-    let (task, _) = board.holder(&[name.clone()], 0)?;
+    if let Some((task, _)) = board.holder(std::slice::from_ref(&name), 0) {
+        return Some(format!(
+            "crew: {name} is being changed by #{} \"{}\" on {}. Take a task with: crew next",
+            task.id, task.title, task.pc
+        ));
+    }
+    // edits that no task knows about are where most merge conflicts come from
+    if !board.is_busy() || name.starts_with(".claude/") || is_ignored(repo, &name) {
+        return None;
+    }
     Some(format!(
-        "crew: {name} is being changed by #{} \"{}\" on {}. Take a task with: crew next",
-        task.id, task.title, task.pc
+        "crew: agents are working on this game, and edits in the main folder clash with theirs later. Make a task \
+         of this first: crew add \"short title\" --files {name}, then crew next <its number>, and edit in the folder \
+         that it prints."
     ))
+}
+
+/// Files that git leaves alone can't cause a conflict.
+fn is_ignored(repo: &str, name: &str) -> bool {
+    try_git(Path::new(repo), &["check-ignore", "--quiet", "--", name]).is_ok_and(|answer| answer.ok)
 }
 
 fn recent_board(repo: &str, config: &Config) -> Result<Board> {
@@ -177,7 +193,11 @@ fn on_prompt(event: &Event, config: &Config) -> Result<Option<String>> {
 }
 
 fn on_start(event: &Event, config: &Config) -> Result<Option<String>> {
-    let Some(repo) = config.repo_at(Path::new(&event.cwd)) else { return Ok(None) };
+    let place = Path::new(&event.cwd);
+    if config.tree_at(place).is_some() {
+        return Ok(None); // the autopilot starts agents in a task folder and tells them everything
+    }
+    let Some(repo) = config.repo_at(place) else { return Ok(None) };
     let board = cached(Path::new(repo))?;
     Ok(Some(format!(
         "This game is shared by agents on several PCs through crew ({} tasks running, {} ready). \

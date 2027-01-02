@@ -5,14 +5,21 @@ use std::env;
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use crate::board::{
-    Author, Board, Message, Problem, Result, State, Task, age, change, clean_pattern, create, fail,
+    Author, Board, Message, Problem, Result, State, Task, age, change, clean_patterns, create, fail,
     git, now, overlap, quiet, random, read, try_git,
 };
 use crate::local::{self, Tree};
+use crate::{board, merge};
 
+/// A test that runs longer than this hangs.
+const LONGEST_TEST: Duration = Duration::from_secs(15 * 60);
+/// Letters of an agent's summary that go on the board.
+const LONGEST_RESULT: usize = 1500;
 /// Rojo's own default is 34872, so that one stays free for the user.
 const FIRST_PORT: u16 = 34880;
 
@@ -83,28 +90,36 @@ fn hide_task_folders(repo: &Path) -> Result<()> {
 
 // --- planning ------------------------------------------------------------------------
 
-/// Put a task on the board. Returns its id, and the tasks it can't run beside.
-pub fn add(repo: &Path, title: &str, files: &[String], after: &[u32], notes: &str) -> Result<(u32, Vec<u32>)> {
-    let files = files.iter().map(|file| clean_pattern(file, repo)).collect::<Result<Vec<_>>>()?;
-    let (_, result) = change(repo, &format!("added task: {title}"), |board| {
-        if let Some(missing) = after.iter().find(|id| !board.tasks.contains_key(id)) {
+/// A task that isn't on the board yet.
+#[derive(Default)]
+pub struct Idea {
+    pub title: String,
+    pub files: Vec<String>,
+    pub shares: Vec<String>,
+    pub after: Vec<u32>,
+    pub notes: String,
+    pub draft: bool,
+}
+
+/// Put a task on the board. Returns its id, and the tasks it can't run beside, each with a
+/// file they both want.
+pub fn add(repo: &Path, idea: &Idea) -> Result<(u32, Vec<(u32, String)>)> {
+    let files = clean_patterns(&idea.files, repo)?;
+    let shares = clean_patterns(&idea.shares, repo)?;
+    if files.is_empty() && shares.is_empty() {
+        return fail("say which files the task may change");
+    }
+    let (_, result) = change(repo, &format!("added task: {}", idea.title), |board| {
+        if let Some(missing) = idea.after.iter().find(|id| !board.tasks.contains_key(id)) {
             return fail(format!("there is no task #{missing}"));
         }
-        let id = board.next_id;
-        let clashes = board
-            .tasks
-            .values()
-            .filter(|task| task.state != State::Done && !after.contains(&task.id))
-            .filter(|task| overlap(&files, &task.files).is_some())
-            .map(|task| task.id)
-            .collect();
-        board.next_id += 1;
-        board.tasks.insert(id, Task {
-            id,
-            title: title.to_string(),
-            notes: notes.to_string(),
+        let task = Task {
+            id: board.next_id,
+            title: idea.title.clone(),
+            notes: idea.notes.clone(),
             files: files.clone(),
-            after: after.to_vec(),
+            shares: shares.clone(),
+            after: idea.after.clone(),
             state: State::Todo,
             pc: String::new(),
             session: String::new(),
@@ -113,10 +128,59 @@ pub fn add(repo: &Path, title: &str, files: &[String], after: &[u32], notes: &st
             beat: 0,
             saved: false,
             landed: String::new(),
-        });
+            draft: idea.draft,
+            question: String::new(),
+            result: String::new(),
+        };
+        let clashes = board
+            .tasks
+            .values()
+            .filter(|other| other.state != State::Done && !idea.after.contains(&other.id))
+            .filter_map(|other| Some((other.id, task.clash(other)?.to_string())))
+            .collect();
+        board.next_id += 1;
+        let id = task.id;
+        board.tasks.insert(id, task);
         Ok((id, clashes))
     })?;
     Ok(result)
+}
+
+/// Start the plan: every planned task may be taken from now on.
+pub fn go(repo: &Path) -> Result<Vec<u32>> {
+    let (_, started) = change(repo, "started the plan", |board| {
+        let planned = board.tasks.values_mut().filter(|task| task.draft);
+        let started: Vec<u32> = planned
+            .map(|task| {
+                task.draft = false;
+                task.id
+            })
+            .collect();
+        if started.is_empty() { fail("no plan is waiting to start") } else { Ok(started) }
+    })?;
+    Ok(started)
+}
+
+/// The user's answer goes into the notes, so whoever takes the task next reads it.
+pub fn answer(repo: &Path, id: u32, text: &str) -> Result<()> {
+    change(repo, &format!("answered #{id}"), |board| match board.tasks.get_mut(&id) {
+        Some(task) if !task.question.is_empty() => {
+            let question = std::mem::take(&mut task.question);
+            task.notes = format!("{}\n\nAn agent asked: {question}\nThe user says: {}", task.notes, text.trim());
+            Ok(())
+        }
+        _ => fail(format!("#{id} has no open question")),
+    })?;
+    Ok(())
+}
+
+/// Set the command that tests the game before every merge.
+pub fn set_check(repo: &Path, command: &str) -> Result<()> {
+    change(repo, "changed the test command", |board| {
+        board.check = command.trim().to_string();
+        Ok(())
+    })?;
+    Ok(())
 }
 
 pub fn delete(repo: &Path, id: u32) -> Result<()> {
@@ -146,9 +210,10 @@ pub struct Taken {
     pub port: u16,
 }
 
-/// Claim a task that clashes with nobody and make a folder for it.
-pub fn take(repo: &Path, wanted: Option<u32>) -> Result<Taken> {
-    let (pc, session) = (local::load()?.pc, local::session());
+/// Claim a task that clashes with nobody and make a folder for it. `session` is the chat
+/// that will work on it.
+pub fn take(repo: &Path, wanted: Option<u32>, session: &str) -> Result<Taken> {
+    let pc = local::load()?.pc;
     let key = format!("{:016x}", random());
     let (board, task) = change(repo, &format!("{pc} took a task"), |board| {
         // an agent that lost its place gets its own task back
@@ -163,7 +228,7 @@ pub fn take(repo: &Path, wanted: Option<u32>) -> Result<Taken> {
         let task = board.tasks.get_mut(&id).expect("choose returns a task that exists");
         task.state = State::Doing;
         task.pc = pc.clone();
-        task.session = session.clone();
+        task.session = session.to_string();
         task.key = key.clone();
         task.started = now();
         task.beat = now();
@@ -250,7 +315,7 @@ fn make_folder(repo: &Path, board: &Board, task: &Task) -> Result<(String, u16)>
             task: task.id,
             key: task.key.clone(),
             session: task.session.clone(),
-            files: task.files.clone(),
+            files: task.all_files(),
             port,
             checked: now(),
             lost: false,
@@ -264,9 +329,8 @@ fn make_folder(repo: &Path, board: &Board, task: &Task) -> Result<(String, u16)>
 }
 
 fn fetch(repo: &Path, branch: &str) -> Result<()> {
-    let update = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
-    git(repo, &["fetch", "--quiet", "origin", &update])?;
-    Ok(())
+    let got = board::fetch(repo, &format!("refs/heads/{branch}"), &format!("refs/remotes/origin/{branch}"))?;
+    if got.ok { Ok(()) } else { fail(format!("can't get {branch} from GitHub: {}", got.err)) }
 }
 
 // --- while working -----------------------------------------------------------------------
@@ -314,10 +378,10 @@ impl Job {
         }
     }
 
-    /// Add files to a running task, unless someone else holds them.
+    /// Add files to a running task, unless someone else holds them. A file that others
+    /// share is shared with us too.
     pub fn claim(&self, files: &[String]) -> Result<Vec<String>> {
-        let folder = Path::new(&self.folder);
-        let files = files.iter().map(|file| clean_pattern(file, folder)).collect::<Result<Vec<_>>>()?;
+        let files = clean_patterns(files, Path::new(&self.folder))?;
         let note = format!("#{} claimed more files", self.tree.task);
         let (_, held) = change(self.repo(), &note, |board| {
             self.owned(board)?;
@@ -327,11 +391,21 @@ impl Job {
                     other.id, other.title, other.pc
                 ));
             }
+            let id = self.tree.task;
+            let shared: Vec<String> =
+                board.in_state(State::Doing).filter(|task| task.id != id).flat_map(|task| task.shares.clone()).collect();
             let task = self.owned(board)?;
             task.beat = now();
-            let new: Vec<_> = files.iter().filter(|file| !task.files.contains(file)).cloned().collect();
-            task.files.extend(new);
-            Ok(task.files.clone())
+            for file in &files {
+                let known = task.files.contains(file) || task.shares.contains(file);
+                let list = match overlap(std::slice::from_ref(file), &shared) {
+                    _ if known => continue,
+                    Some(_) => &mut task.shares,
+                    None => &mut task.files,
+                };
+                list.push(file.clone());
+            }
+            Ok(task.all_files())
         })?;
         local::edit(|config| {
             if let Some(tree) = config.trees.get_mut(&self.folder) {
@@ -360,16 +434,19 @@ impl Job {
         Ok(branch)
     }
 
-    /// Check the task and merge it into the base branch.
-    pub fn finish(&self) -> Result<Finished> {
+    /// Check the task and merge it into the base branch. `result` tells the user what was
+    /// done. With `reviewed`, the agent has looked at lines that a merge dropped.
+    pub fn finish(&self, result: &str, reviewed: bool) -> Result<Finished> {
         let mut notes = Vec::new();
-        let task = self.land(&mut notes)?;
+        let task = self.land(reviewed, &mut notes)?;
         let landed = self.git(&["rev-parse", "--short", "HEAD"])?;
         let (_, freed) = change(self.repo(), &format!("finished #{}", task.id), |board| {
             let before = board.ready();
             let task = self.owned(board)?;
             task.state = State::Done;
             task.landed = landed.clone();
+            task.beat = now();
+            task.result = result.trim().chars().take(LONGEST_RESULT).collect();
             task.key.clear();
             Ok(board.ready().into_iter().filter(|id| !before.contains(id)).collect())
         })?;
@@ -383,33 +460,43 @@ impl Job {
 
     /// Bring in what the others merged, check the result, and push it. If someone else
     /// pushes first, do it all again with their work included.
-    fn land(&self, notes: &mut Vec<String>) -> Result<Task> {
+    fn land(&self, reviewed: bool, notes: &mut Vec<String>) -> Result<Task> {
+        let folder = Path::new(&self.folder);
         for _ in 0..6 {
-            if !self.git(&["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
-                return fail("finish the merge first: fix the marked files, commit, then run crew done again");
-            }
-            self.need_clean()?;
             let (mut board, _) = read(self.repo())?;
             let task = self.owned(&mut board)?.clone();
+            let open = merge::open_files(folder)?;
+            if !open.is_empty() {
+                let what = merge::explain(folder, &board, &open)?;
+                return Err(Problem::Conflict(format!("finish the merge first. {what}")));
+            }
+            self.need_clean()?;
             let base = board.base.as_str();
-            fetch(Path::new(&self.folder), base)?;
-            let theirs = format!("origin/{base}");
-            let merged = self.try_git(&["merge", "--quiet", "-m", &format!("merged {base}"), &theirs])?;
+            fetch(folder, base)?;
+            // stick to this commit: other agents on this PC share origin/<base> and can move it
+            // while we work, and then their files would look like ours
+            let theirs = self.git(&["rev-parse", &format!("origin/{base}")])?;
+            let note = format!("merged {base}");
+            // zdiff3 also shows how the lines were before, which makes conflicts easier to understand
+            let style = "merge.conflictStyle=zdiff3";
+            let merged = self.try_git(&["-c", style, "merge", "--quiet", "-m", &note, &theirs])?;
             if !merged.ok {
-                let files = self.git(&["diff", "--name-only", "--diff-filter=U"])?;
-                let what = if files.is_empty() { merged.err } else { files };
-                return fail(format!(
-                    "{base} changed the same lines as you. Fix these files, commit, then run crew done again:\n{what}"
-                ));
+                let open = merge::open_files(folder)?;
+                if open.is_empty() {
+                    return fail(format!("can't merge {base}: {}", merged.err));
+                }
+                return Err(Problem::Conflict(merge::explain(folder, &board, &open)?));
+            }
+            if !reviewed && let Some(lost) = merge::lost_lines(folder, &theirs)? {
+                return Err(Problem::Check(lost));
             }
             self.check(&board, &theirs, notes)?;
             let sent = self.try_git(&["push", "--quiet", "origin", &format!("HEAD:refs/heads/{base}")])?;
             if sent.ok {
                 return Ok(task);
             }
-            let known = self.git(&["rev-parse", &theirs])?;
             let newest = self.git(&["ls-remote", "origin", &format!("refs/heads/{base}")])?;
-            if newest.starts_with(&known) {
+            if newest.starts_with(&theirs) {
                 return fail(format!("GitHub refused the push to {base}: {}", sent.err)); // nobody was faster
             }
         }
@@ -427,9 +514,16 @@ impl Job {
             ));
         }
         let lines = self.git(&["diff", base, "HEAD"])?;
-        if lines.lines().any(|line| line.starts_with("+<<<<<<< ") || line.starts_with("+>>>>>>> ")) {
-            return fail("there are still conflict marks (<<<<<<< or >>>>>>>) in your files");
+        let marks = ["+<<<<<<< ", "+||||||| ", "+>>>>>>> "];
+        if lines.lines().any(|line| marks.iter().any(|mark| line.starts_with(mark))) {
+            return fail("there are still conflict marks (<<<<<<<, ||||||| or >>>>>>>) in your files");
         }
+        self.build(notes)?;
+        self.test(&board.check)
+    }
+
+    /// Does the game still build, with everyone's work in it?
+    fn build(&self, notes: &mut Vec<String>) -> Result<()> {
         if !Path::new(&self.folder).join("default.project.json").exists() {
             return Ok(());
         }
@@ -447,16 +541,104 @@ impl Job {
         fail(format!("rojo build fails, fix this first:\n{}", String::from_utf8_lossy(&built.stderr).trim()))
     }
 
+    /// Run the game's own tests, if it has a command for them. Two changes can fit together
+    /// as text and still break each other, and only a test finds that.
+    fn test(&self, command: &str) -> Result<()> {
+        if command.is_empty() {
+            return Ok(());
+        }
+        let mut shell = Command::new("cmd");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            shell.raw_arg(format!("/d /s /c \"{command}\"")); // leaves quotes in the command alone
+        }
+        let path = env::temp_dir().join(format!("crew-test-{:x}.txt", random()));
+        let output = fs::File::create(&path)?;
+        shell.current_dir(&self.folder).stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output);
+        let mut running = quiet(&mut shell).spawn()?;
+        let start = Instant::now();
+        let passed = loop {
+            if let Some(status) = running.try_wait()? {
+                break status.success();
+            }
+            if start.elapsed() > LONGEST_TEST {
+                running.kill()?;
+                running.wait()?;
+                break false;
+            }
+            sleep(Duration::from_millis(200));
+        };
+        let text = String::from_utf8_lossy(&fs::read(&path)?).into_owned();
+        let _ = fs::remove_file(path);
+        if passed {
+            return Ok(());
+        }
+        let lines: Vec<&str> = text.trim().lines().collect();
+        let end = lines[lines.len().saturating_sub(40)..].join("\n");
+        fail(format!(
+            "the game's tests fail now that everyone's work is together. Fix this, commit and try again.\n\
+             Test command: {command}\n{end}"
+        ))
+    }
+
     /// Stop working on a task, but keep its commits for whoever takes it next.
     pub fn put_back(&self) -> Result<()> {
+        self.stop("")
+    }
+
+    /// Put the task back with a question. Nobody takes it until the user answered.
+    pub fn ask(&self, question: &str) -> Result<()> {
+        if question.trim().is_empty() {
+            return fail("write down what the user should decide");
+        }
+        self.stop(question.trim())
+    }
+
+    fn stop(&self, question: &str) -> Result<()> {
+        if !merge::open_files(Path::new(&self.folder))?.is_empty() {
+            self.git(&["merge", "--abort"])?; // the next one gets the same conflict, explained again
+        }
         self.need_clean()?;
         let (mut board, _) = read(self.repo())?;
         let branch = branch_name(self.owned(&mut board)?);
         if self.git(&["rev-list", "--count", &format!("origin/{}..HEAD", board.base)])? != "0" {
             self.save()?;
         }
+        if !question.is_empty() {
+            change(self.repo(), &format!("#{} has a question", self.tree.task), |board| {
+                self.owned(board)?.question = question.to_string();
+                Ok(())
+            })?;
+        }
         give_back(self.repo(), self.tree.task, Some(&self.tree.key))?;
         self.remove_folder(&branch, &mut Vec::new())
+    }
+
+    /// Commit whatever is there, so that nothing gets lost when an agent can't go on.
+    pub fn commit_rest(&self) -> Result<()> {
+        if merge::open_files(Path::new(&self.folder))?.is_empty() && !self.git(&["status", "--porcelain"])?.is_empty() {
+            self.git(&["add", "--all"])?;
+            self.git(&["commit", "--quiet", "-m", "saved unfinished work"])?;
+        }
+        Ok(())
+    }
+
+    /// Tell the other PCs that we are still on it, if they haven't heard from us for a while.
+    pub fn beat_if_due(&self, every: u64) -> Result<()> {
+        let known = local::load()?.trees.get(&self.folder).map_or(0, |tree| tree.checked);
+        if now().saturating_sub(known) < every {
+            return Ok(());
+        }
+        change(self.repo(), &format!("#{} is still going", self.tree.task), |board| {
+            self.owned(board)?.beat = now();
+            Ok(())
+        })?;
+        local::edit(|config| {
+            if let Some(tree) = config.trees.get_mut(&self.folder) {
+                tree.checked = now();
+            }
+        })
     }
 
     fn remove_folder(&self, branch: &str, notes: &mut Vec<String>) -> Result<()> {
@@ -547,12 +729,16 @@ pub fn describe(board: &Board) -> String {
     let mut lines = Vec::new();
     for task in board.in_state(State::Doing) {
         let stuck = if task.is_stale() { format!(", silent for {}", age(task.beat)) } else { String::new() };
-        let (id, title, pc, files) = (task.id, &task.title, &task.pc, task.files.join(" "));
+        let (id, title, pc, files) = (task.id, &task.title, &task.pc, task.all_files().join(" "));
         lines.push(format!("doing  #{id} {title}  [{pc}, {}{stuck}]  {files}", age(task.started)));
     }
     for task in board.in_state(State::Todo) {
         let why = board.blockers(task);
-        if why.is_empty() {
+        if !task.question.is_empty() {
+            lines.push(format!("asks   #{} {}: {}", task.id, task.title, task.question));
+        } else if task.draft {
+            lines.push(format!("plan   #{} {}  {}", task.id, task.title, task.all_files().join(" ")));
+        } else if why.is_empty() {
             lines.push(format!("ready  #{} {}", task.id, task.title));
         } else {
             lines.push(format!("waits  #{} {}  ({})", task.id, task.title, why.join("; ")));

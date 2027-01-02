@@ -9,10 +9,12 @@
 //! reads again and picks something else.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fmt;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::Write;
+use std::io::{Write, stderr, stdin, stdout};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,9 +22,11 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
 
 const REF: &str = "refs/crew/board";
-const VERSION: u32 = 1;
+/// Goes up when older versions of crew would get something wrong about a board.
+const VERSION: u32 = 2;
 const KEEP_MESSAGES: usize = 100;
 /// Seconds without a sign of life before a task looks stuck.
 const STALE_AFTER: u64 = 45 * 60;
@@ -37,12 +41,20 @@ pub enum Problem {
     Waiting(String),
     /// This task was handed to someone else.
     Lost(String),
+    /// Two tasks changed the same lines, and the agent has to put them together.
+    Conflict(String),
+    /// The merge looks wrong, but the agent may say that it is right.
+    Check(String),
     Other(String),
 }
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let (Problem::Waiting(text) | Problem::Lost(text) | Problem::Other(text)) = self;
+        let (Problem::Waiting(text)
+        | Problem::Lost(text)
+        | Problem::Conflict(text)
+        | Problem::Check(text)
+        | Problem::Other(text)) = self;
         f.write_str(text)
     }
 }
@@ -72,6 +84,9 @@ pub struct Board {
     pub version: u32,
     /// The branch that finished tasks go into.
     pub base: String,
+    /// A command that tests the game, run before every merge. Empty if there is none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub check: String,
     pub author: Author,
     pub next_id: u32,
     pub tasks: BTreeMap<u32, Task>,
@@ -102,6 +117,10 @@ pub struct Task {
     pub notes: String,
     /// Files this task may change. No other running task may touch them.
     pub files: Vec<String>,
+    /// Files that it only changes in a few places, like a shared config. Several running
+    /// tasks may have the same ones, and git puts their changes together at the end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<String>,
     /// Tasks that have to be done first.
     pub after: Vec<u32>,
     pub state: State,
@@ -115,6 +134,15 @@ pub struct Task {
     /// True when unfinished commits are on GitHub.
     pub saved: bool,
     pub landed: String,
+    /// Part of a plan that the user hasn't started yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub draft: bool,
+    /// What only the user can answer. The task waits until they do.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    /// What the agent says it did, for the user.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -131,6 +159,20 @@ impl Task {
     pub fn is_stale(&self) -> bool {
         self.state == State::Doing && now().saturating_sub(self.beat) > STALE_AFTER
     }
+
+    /// Every file it may touch, whether it shares it or not.
+    pub fn all_files(&self) -> Vec<String> {
+        self.files.iter().chain(&self.shares).cloned().collect()
+    }
+
+    /// The first file that keeps two tasks from running together. Both may share a file,
+    /// but if one of them wants it alone, the other has to wait.
+    pub fn clash<'a>(&'a self, other: &'a Task) -> Option<&'a str> {
+        overlap(&self.files, &other.files)
+            .or_else(|| overlap(&self.files, &other.shares))
+            .or_else(|| overlap(&self.shares, &other.files))
+            .map(|(_, file)| file)
+    }
 }
 
 impl Board {
@@ -138,7 +180,7 @@ impl Board {
         self.tasks.values().filter(move |task| task.state == state)
     }
 
-    /// The running task that holds one of these files: (task, which of its files).
+    /// The running task that has one of these files for itself: (task, which of its files).
     pub fn holder(&self, files: &[String], except: u32) -> Option<(&Task, &str)> {
         self.in_state(State::Doing)
             .filter(|task| task.id != except)
@@ -148,17 +190,28 @@ impl Board {
     /// Why a task can't start yet. Empty means go.
     pub fn blockers(&self, task: &Task) -> Vec<String> {
         let mut reasons = Vec::new();
+        if task.draft {
+            reasons.push("its plan hasn't started, see: crew go".into());
+        }
+        if !task.question.is_empty() {
+            reasons.push(format!("needs an answer: {}", task.question));
+        }
         for id in &task.after {
             if self.tasks.get(id).is_some_and(|other| other.state != State::Done) {
                 reasons.push(format!("needs #{id} first"));
             }
         }
         for other in self.in_state(State::Doing).filter(|other| other.id != task.id) {
-            if let Some((_, file)) = overlap(&task.files, &other.files) {
+            if let Some(file) = task.clash(other) {
                 reasons.push(format!("#{} on {} is using {file}", other.id, other.pc));
             }
         }
         reasons
+    }
+
+    /// Whether agents are at work here, or could start right now.
+    pub fn is_busy(&self) -> bool {
+        self.in_state(State::Doing).next().is_some() || !self.ready().is_empty()
     }
 
     pub fn ready(&self) -> Vec<u32> {
@@ -186,6 +239,26 @@ pub fn clean_pattern(text: &str, repo: &Path) -> Result<String> {
         return Ok(format!("{path}/*"));
     }
     Ok(path.to_string())
+}
+
+/// The same for a whole list. Agents like to write "a.luau,b.luau" as if it were one
+/// file, which would match nothing and so protect nothing.
+pub fn clean_patterns(texts: &[String], repo: &Path) -> Result<Vec<String>> {
+    let mut clean = Vec::new();
+    for part in texts.iter().flat_map(|text| split_list(text, repo)) {
+        let pattern = clean_pattern(part, repo)?;
+        if !clean.contains(&pattern) {
+            clean.push(pattern);
+        }
+    }
+    Ok(clean)
+}
+
+fn split_list<'a>(text: &'a str, repo: &Path) -> Vec<&'a str> {
+    if !text.contains(',') || repo.join(text).exists() {
+        return vec![text]; // a comma can really be part of a name
+    }
+    text.split(',').map(str::trim).filter(|part| !part.is_empty()).collect()
 }
 
 /// The first pair of patterns that could mean the same file.
@@ -244,6 +317,19 @@ pub fn quiet(command: &mut Command) -> &mut Command {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     command
+}
+
+/// Start another crew that goes on when this one ends.
+pub fn in_background(args: &[&str]) -> Result<()> {
+    // Windows would hand our output on to it. Whoever reads that output, like an agent that
+    // ran this command, would then wait until the other program ends too.
+    for handle in [stdin().as_raw_handle(), stdout().as_raw_handle(), stderr().as_raw_handle()] {
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+    let mut command = Command::new(env::current_exe()?);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    quiet(&mut command).spawn()?;
+    Ok(())
 }
 
 /// Run git and report what happened, good or bad.
@@ -305,23 +391,48 @@ fn run_git(repo: &Path, args: &[&str], input: &str, author: Option<&Author>) -> 
 
 /// Get the newest board from GitHub, and its version (a commit id).
 pub fn read(repo: &Path) -> Result<(Board, String)> {
-    let update = format!("+{REF}:{REF}");
-    let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", &update];
-    let got = try_git(repo, &args)?;
+    let got = fetch(repo, REF, REF)?;
     if !got.ok {
         if got.err.contains("couldn't find remote ref") {
             return fail("this game has no board yet. Run: crew init --base <branch>");
         }
         return fail(format!("can't reach the board: {}", got.err));
     }
-    Ok((cached(repo)?, git(repo, &["rev-parse", REF])?))
+    // look at one fixed version, because another crew on this PC can move REF at any moment
+    let version = git(repo, &["rev-parse", REF])?;
+    Ok((board_at(repo, &version)?, version))
+}
+
+/// Copy a branch from GitHub. Several agents on this PC may do that at the same moment.
+/// Then git lets only one of them through, and the others have to try again.
+pub fn fetch(repo: &Path, from: &str, to: &str) -> Result<Output> {
+    let update = format!("+{from}:{to}");
+    let args = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", &update];
+    let mut got = try_git(repo, &args)?;
+    for _ in 0..10 {
+        let collided = ["incorrect old value", "cannot lock ref", "unable to update local ref", ".lock"];
+        if got.ok || !collided.iter().any(|text| got.err.contains(text)) {
+            break;
+        }
+        sleep(Duration::from_millis(100 + random() % 300));
+        got = try_git(repo, &args)?;
+    }
+    Ok(got)
 }
 
 /// The board as this PC last saw it. Doesn't use the internet.
 pub fn cached(repo: &Path) -> Result<Board> {
-    let board: Board = serde_json::from_str(&git(repo, &["show", &format!("{REF}:board.json")])?)?;
+    board_at(repo, REF)
+}
+
+fn board_at(repo: &Path, version: &str) -> Result<Board> {
+    let mut board: Board = serde_json::from_str(&git(repo, &["show", &format!("{version}:board.json")])?)?;
     if board.version > VERSION {
         return fail("another PC has a newer crew. Run: crew update");
+    }
+    // boards from older versions can have several files in one entry
+    for task in board.tasks.values_mut().filter(|task| task.state != State::Done) {
+        task.files = clean_patterns(&task.files, repo)?;
     }
     Ok(board)
 }
@@ -342,7 +453,7 @@ fn write(repo: &Path, board: &Board, parent: &str, note: &str) -> Result<bool> {
     let lease = format!("--force-with-lease={REF}:{parent}");
     let sent = try_git(repo, &["push", "--quiet", &lease, "origin", &format!("{commit}:{REF}")])?;
     if sent.ok {
-        git(repo, &["update-ref", REF, &commit])?;
+        try_git(repo, &["update-ref", REF, &commit])?; // if this fails, the next read gets it anyway
         return Ok(true);
     }
     let newest = git(repo, &["ls-remote", "origin", REF])?;
@@ -366,6 +477,11 @@ pub fn change<T>(repo: &Path, note: &str, edit: impl Fn(&mut Board) -> Result<T>
         if board == before {
             return Ok((board, result));
         }
+        // older versions would forget these and hand out the task anyway
+        let is_new = |task: &Task| task.draft || !task.question.is_empty() || !task.shares.is_empty();
+        if !board.check.is_empty() || board.tasks.values().any(is_new) {
+            board.version = VERSION;
+        }
         let extra = board.messages.len().saturating_sub(KEEP_MESSAGES);
         board.messages.drain(..extra);
         if write(repo, &board, &version, note)? {
@@ -378,8 +494,9 @@ pub fn change<T>(repo: &Path, note: &str, edit: impl Fn(&mut Board) -> Result<T>
 
 pub fn create(repo: &Path, base: &str, author: Author) -> Result<()> {
     let board = Board {
-        version: VERSION,
+        version: 1, // it goes up by itself once something needs the newer one
         base: base.to_string(),
+        check: String::new(),
         author,
         next_id: 1,
         tasks: BTreeMap::new(),
@@ -458,6 +575,12 @@ mod tests {
         assert!(!clash("src/client/*View.luau", "src/client/*Scene.luau"));
         assert!(!clash("src/client/*", "src/client2/A.luau"));
         assert!(!clash("a*b", "a*c"));
+    }
+
+    #[test]
+    fn splits_lists_that_were_written_with_commas() {
+        let texts = ["src/A.luau,src/B.luau, src/".to_string(), "src/A.luau".to_string()];
+        assert_eq!(clean_patterns(&texts, Path::new(".")).unwrap(), ["src/A.luau", "src/B.luau", "src/*"]);
     }
 
     #[test]
