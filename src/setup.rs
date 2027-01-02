@@ -8,7 +8,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 use crate::board::{Problem, Result, fail, quiet};
-use crate::{local, remote};
+use crate::{autopilot, local, remote};
 
 const DOWNLOAD: &str = "https://github.com/kerwinmok/AGENT-SETUP/releases/latest/download/crew.exe";
 /// include_str! puts the file's text inside the program, so there is only one file to download.
@@ -50,6 +50,9 @@ pub fn install(name: Option<String>) -> Result<()> {
             println!("Missing: {tool} ({why}). {how}");
         }
     }
+    if is_real() && let Err(problem) = autopilot::find_claude() {
+        println!("Missing for the autopilot: {problem}");
+    }
     println!("Restart the Claude app so it finds the crew command.");
     Ok(())
 }
@@ -71,10 +74,11 @@ fn copy_program() -> Result<PathBuf> {
     let myself = env::current_exe()?;
     if local::tidy(&myself) != local::tidy(&target) {
         if target.exists() {
-            // Windows won't overwrite a running program, but it lets us rename it
-            let old = folder.join("crew-old.exe");
-            let _ = fs::remove_file(&old);
-            fs::rename(&target, old)?;
+            // Windows won't overwrite a running program, but it lets us rename it. Even the
+            // renamed one may still be running, so there can be several.
+            let mut names = (1..20).map(|number| folder.join(format!("crew-old-{number}.exe")));
+            let old = names.find(|name| !name.exists() || fs::remove_file(name).is_ok());
+            fs::rename(&target, old.unwrap_or_else(|| folder.join("crew-old.exe")))?;
         }
         fs::copy(myself, &target)?;
     }
@@ -154,21 +158,22 @@ fn windows_extras(program: &Path) -> Result<()> {
     )
 }
 
-/// Start the remote control server when you sign in to Windows, or stop doing so.
-pub fn start_with_windows(on: bool) -> Result<()> {
+/// Start a part of crew, like "remote" or "autopilot", when you sign in to Windows, or stop
+/// doing so.
+pub fn start_with_windows(part: &str, on: bool) -> Result<()> {
     if !is_real() {
         return Ok(());
     }
     let script = if on {
-        r"$link = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Startup') + '\Crew remote.lnk')
+        r"$link = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Startup') + '\Crew PART.lnk')
         $link.TargetPath = $env:CREW_FOLDER + '\crew.exe'
-        $link.Arguments = 'remote'
+        $link.Arguments = 'PART'
         $link.WindowStyle = 7
         $link.Save()"
     } else {
-        r"Remove-Item ([Environment]::GetFolderPath('Startup') + '\Crew remote.lnk') -ErrorAction SilentlyContinue"
+        r"Remove-Item ([Environment]::GetFolderPath('Startup') + '\Crew PART.lnk') -ErrorAction SilentlyContinue"
     };
-    powershell(script, &local::home().join("bin/crew.exe"))
+    powershell(&script.replace("PART", part), &local::home().join("bin/crew.exe"))
 }
 
 fn powershell(script: &str, program: &Path) -> Result<()> {
@@ -184,8 +189,12 @@ fn powershell(script: &str, program: &Path) -> Result<()> {
 
 pub fn remove() -> Result<()> {
     edit_hooks(None)?;
-    if local::load()?.remote {
+    let config = local::load()?;
+    if config.remote {
         remote::turn_off()?;
+    }
+    if config.autopilot.on {
+        autopilot::turn_off(true)?;
     }
     let skill = claude_folder().join("skills/crew/SKILL.md");
     if skill.exists() {

@@ -25,7 +25,7 @@ use tungstenite::handshake::derive_accept_key;
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
-use crate::board::{Problem, Result, fail, now, quiet};
+use crate::board::{Problem, Result, fail, in_background, now};
 use crate::local::{self, Device, Pairing};
 use crate::screen::{self, Button, Camera, Screen};
 use crate::tailscale::{self, Tailscale};
@@ -49,7 +49,7 @@ const CONNECTIONS: usize = 24;
 pub fn turn_on() -> Result<()> {
     tailscale::share(PORT)?;
     local::edit(|config| config.remote = true)?;
-    setup::start_with_windows(true)?;
+    setup::start_with_windows("remote", true)?;
     start()
 }
 
@@ -58,14 +58,13 @@ pub fn turn_off() -> Result<()> {
         config.remote = false; // the server sees this and stops
         config.pairing = None;
     })?;
-    setup::start_with_windows(false)?;
+    setup::start_with_windows("remote", false)?;
     tailscale::stop_sharing()
 }
 
 /// Start the server as a program of its own, so it stays when the dashboard is closed.
 pub fn start() -> Result<()> {
-    quiet(Command::new(env::current_exe()?).args(["remote", "--here"])).spawn()?;
-    Ok(())
+    in_background(&["remote", "--here"])
 }
 
 pub fn is_running() -> bool {

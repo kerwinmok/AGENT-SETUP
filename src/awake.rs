@@ -3,8 +3,6 @@
 //! Both talk to Windows directly. Rust can't check what happens inside Windows' own
 //! functions, so calling them needs an `unsafe` block.
 
-use std::env;
-use std::process::Command;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -27,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::{PCWSTR, w};
 
-use crate::board::{Result, fail, quiet};
+use crate::board::{Result, fail, in_background};
 
 const NAME: PCWSTR = w!("crew-black-screen");
 /// "Layered" is what allows clicks to fall through the window for a moment.
@@ -56,8 +54,7 @@ pub fn keep(awake: bool, screen_on: bool) {
 /// The screen isn't switched off, because newer laptops go to sleep when that happens.
 pub fn black_screen(here: bool) -> Result<()> {
     if !here {
-        quiet(Command::new(env::current_exe()?).args(["dark", "--here"])).spawn()?;
-        return Ok(());
+        return in_background(&["dark", "--here"]);
     }
     unsafe {
         if !FindWindowW(NAME, null()).is_null() {
