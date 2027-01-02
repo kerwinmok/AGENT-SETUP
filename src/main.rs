@@ -1,11 +1,13 @@
 //! The crew command. This file only reads the command line and prints results.
 
 mod app;
+mod autopilot;
 mod awake;
 mod board;
 mod gemini;
 mod hook;
 mod local;
+mod merge;
 mod phone;
 mod remote;
 mod screen;
@@ -38,16 +40,24 @@ enum Cmd {
     /// Put a task on the board
     Add {
         title: String,
-        /// Files or folders the task may change
-        #[arg(long, required = true, num_args = 1..)]
+        /// Files or folders that only this task may change
+        #[arg(long, num_args = 1.., required_unless_present = "shares")]
         files: Vec<String>,
+        /// Files it only changes in a few places. Tasks that share a file can run together
+        #[arg(long, num_args = 1..)]
+        shares: Vec<String>,
         /// Numbers of tasks that must be done first
         #[arg(long, num_args = 1..)]
         after: Vec<u32>,
         /// What the agent needs to know, and when the task is done
         #[arg(long, default_value = "")]
         notes: String,
+        /// Part of a plan: nobody takes it before crew go
+        #[arg(long)]
+        draft: bool,
     },
+    /// Start the plan: agents may take its tasks from now on
+    Go,
     /// Take a task and make a folder for it
     Next {
         /// A task number, or leave it out for the first free one
@@ -64,7 +74,44 @@ enum Cmd {
     /// Send unfinished commits to GitHub
     Save,
     /// Check your task and merge it
-    Done,
+    Done {
+        /// What you did, and what the user should try out
+        #[arg(long, default_value = "")]
+        result: String,
+        /// The lines that your merge dropped had to go
+        #[arg(long)]
+        reviewed: bool,
+    },
+    /// Put your task back with a question for the user
+    Stuck { question: String },
+    /// Answer an agent's question, so that its task can go on
+    Answer { task: u32, text: String },
+    /// Set a command that tests the game before every merge ("" for none)
+    Check { command: String },
+    /// Let this PC do tasks by itself, one after the other
+    Autopilot {
+        /// How many agents work at the same time
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=autopilot::MOST_AGENTS as i64))]
+        agents: Option<u8>,
+        /// Whether its first agent may use Roblox Studio
+        #[arg(long)]
+        studio: Option<bool>,
+        /// Finish the running tasks, then stop
+        #[arg(long)]
+        stop: bool,
+        /// Stop right away. The next start goes on where it was
+        #[arg(long, conflicts_with = "stop")]
+        stop_now: bool,
+        /// Show what it is doing
+        #[arg(long)]
+        status: bool,
+        /// Sign in to Claude, needed once per PC
+        #[arg(long)]
+        sign_in: bool,
+        /// Used by the program itself
+        #[arg(long, hide = true)]
+        here: bool,
+    },
     /// Put your task back on the board
     Drop,
     /// Take a task back from a PC that stopped
@@ -171,6 +218,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(problem) => {
             eprintln!("crew: {problem}");
+            match problem {
+                Problem::Conflict(_) => eprintln!("Then run crew done again."),
+                Problem::Check(_) => eprintln!("If they really had to go, run: crew done --reviewed"),
+                _ => {}
+            }
             ExitCode::FAILURE
         }
     }
@@ -184,22 +236,19 @@ fn run(command: Cmd) -> Result<()> {
             println!("{}", work::describe(&board));
             show_messages(&board, &repo)?;
         }
-        Cmd::Add { title, files, after, notes } => {
-            let (id, clashes) = work::add(&here()?, &title, &files, &after, &notes)?;
+        Cmd::Add { title, files, shares, after, notes, draft } => {
+            let (id, clashes) = work::add(&here()?, &work::Idea { title, files, shares, after, notes, draft })?;
             println!("Added #{id}");
-            if !clashes.is_empty() {
-                println!(
-                    "It shares files with {}, so they can't run at the same time. \
-                     Split the files differently if they should.",
-                    numbers(&clashes)
-                );
+            for (other, file) in clashes {
+                println!("It can't run at the same time as #{other}, because of {file}.");
             }
         }
+        Cmd::Go => println!("Started: {}", numbers(&work::go(&here()?)?)),
         Cmd::Next { task, wait } => next(task, wait)?,
         Cmd::Claim { files } => println!("Yours now: {}", work::current()?.claim(&files)?.join(" ")),
         Cmd::Save => println!("Saved on GitHub as {}", work::current()?.save()?),
-        Cmd::Done => {
-            let result = work::current()?.finish()?;
+        Cmd::Done { result, reviewed } => {
+            let result = work::current()?.finish(&result, reviewed)?;
             println!("#{} is merged.", result.task.id);
             for note in result.notes {
                 println!("Note: {note}");
@@ -207,6 +256,30 @@ fn run(command: Cmd) -> Result<()> {
             if !result.freed.is_empty() {
                 println!("Now ready: {}", numbers(&result.freed));
             }
+        }
+        Cmd::Stuck { question } => {
+            let job = work::current()?;
+            job.ask(&question)?;
+            println!("#{} waits for the user's answer. Take another task with: crew next", job.tree.task);
+        }
+        Cmd::Answer { task, text } => {
+            work::answer(&here()?, task, &text)?;
+            println!("#{task} can go on.");
+        }
+        Cmd::Check { command } => {
+            work::set_check(&here()?, &command)?;
+            println!("Saved. crew done runs it before every merge.");
+        }
+        Cmd::Autopilot { here: true, .. } => autopilot::serve()?,
+        Cmd::Autopilot { sign_in: true, .. } => autopilot::sign_in()?,
+        Cmd::Autopilot { status: true, .. } => println!("{}", autopilot::describe(&local::load()?)),
+        Cmd::Autopilot { stop, stop_now, .. } if stop || stop_now => {
+            autopilot::turn_off(stop_now)?;
+            println!("{}", if stop_now { "Stopping." } else { "Stops when the running tasks are done." });
+        }
+        Cmd::Autopilot { agents, studio, .. } => {
+            autopilot::turn_on(agents.map(usize::from), studio)?;
+            println!("{}", autopilot::describe(&local::load()?));
         }
         Cmd::Drop => {
             let job = work::current()?;
@@ -267,7 +340,7 @@ fn here() -> Result<PathBuf> {
 fn next(wanted: Option<u32>, wait: u64) -> Result<()> {
     let (repo, start) = (here()?, Instant::now());
     let taken = loop {
-        match work::take(&repo, wanted) {
+        match work::take(&repo, wanted, &local::session()) {
             Err(Problem::Waiting(_)) if start.elapsed() < Duration::from_secs(wait * 60) => {
                 sleep(Duration::from_secs(20));
             }
@@ -278,6 +351,9 @@ fn next(wanted: Option<u32>, wait: u64) -> Result<()> {
     println!("#{} {}", task.id, task.title);
     println!("Folder: {}", taken.folder);
     println!("Files:  {}", task.files.join(" "));
+    if !task.shares.is_empty() {
+        println!("Shared: {} (others change these too, so touch only the lines you need)", task.shares.join(" "));
+    }
     println!("Rojo:   rojo serve --port {}", taken.port);
     if !task.notes.is_empty() {
         println!("Notes:  {}", task.notes);
